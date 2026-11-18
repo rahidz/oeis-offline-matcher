@@ -118,7 +118,7 @@ def _record(row: sqlite3.Row) -> dict:
     return record
 
 
-SELECT = "s.id,s.name,s.terms,s.keywords,s.formula,m.comments,m.references_text,m.links,m.crossrefs,m.inbound_links"
+SELECT = "s.id,s.name,s.offset0,s.terms,s.keywords,s.formula,m.comments,m.references_text,m.links,m.crossrefs,m.inbound_links"
 
 
 def _affine_key(terms: list[int]) -> tuple[int, ...] | None:

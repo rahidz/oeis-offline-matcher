@@ -6,7 +6,7 @@ from math import comb
 from typing import Any, cast
 
 MAX_PERIOD = 8
-MAX_DEGREE = 3
+MAX_DEGREE = 4
 MIN_HOLDOUT = 2
 
 
@@ -33,13 +33,14 @@ def _fit(terms: Sequence[int], indices: range, check: Callable[[], None]) -> lis
 
 
 def _formula(coefficients: list[int]) -> str:
-    c0, c1, c2, c3 = coefficients + [0] * (MAX_DEGREE + 1 - len(coefficients))
-    # Expand binom(m, k) into ordinary powers; scale by 3! to stay integral.
-    scaled = [6 * c0, 6 * c1 - 3 * c2 + 2 * c3, 3 * (c2 - c3), c3]
-    if all(c % 6 == 0 for c in scaled):
-        terms = [(c // 6, basis) for c, basis in zip(scaled, ("", "m", "m^2", "m^3"))][::-1]
+    c0, c1, c2, c3, c4 = coefficients + [0] * (MAX_DEGREE + 1 - len(coefficients))
+    # Expand 24 * sum(c_j * binom(m,j)) in the power basis.
+    scaled = [24*c0, 24*c1 - 12*c2 + 8*c3 - 6*c4,
+              12*c2 - 12*c3 + 11*c4, 4*c3 - 6*c4, c4]
+    if all(c % 24 == 0 for c in scaled):
+        terms = [(c // 24, basis) for c, basis in zip(scaled, ("", "m", "m^2", "m^3", "m^4"))][::-1]
     else:
-        terms = list(zip(coefficients, ("", "m", "binom(m, 2)", "binom(m, 3)")))
+        terms = list(zip(coefficients, ("", "m", "binom(m, 2)", "binom(m, 3)", "binom(m, 4)")))
     pieces = []
     for coefficient, basis in terms:
         if not coefficient:

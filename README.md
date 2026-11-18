@@ -53,9 +53,9 @@ pagination, with A-number tie-breaking. Search is read-only and offline; without
 precomputed profiles it computes scores on demand, which is slower for broad queries.
 
 **Discovery** rewards description-length savings and exact held-out prediction
-from bounded polynomial, linear-recurrence, and affine-ratio probes. Models are
+from bounded polynomial, quasipolynomial, linear-recurrence, and affine-ratio probes. Models are
 fitted and selected using the first two thirds of at most 48 stored terms; at least
-three untouched terms must match. Costs include parameters and seeds. Constant,
+three untouched terms must match (for quasipolynomials, at least two per residue). Costs include parameters and seeds. Constant,
 linear, and geometric models receive a triviality penalty. Nontrivial structure
 points receive a modest crowding discount when other catalog entries have exact
 affine-equivalent first 16 terms (rational scale/offset, including sign reversal).
@@ -182,12 +182,18 @@ oeis quasipolynomial "0,0,1,2,4,6,9,12,16,20"
 
 Here the even terms satisfy `a(2m) = m²` and the odd terms satisfy `a(2m+1) = m²+m`.
 The first input has index 0; use `--index-origin 1` on the standalone command for one-based data.
-Periods 1–8 are tried in order (1 is an ordinary polynomial), with degrees 0–3 per class.
+Periods 1–8 are tried in order (1 is an ordinary polynomial), with degrees 0–4 per class.
 Each degree-`d` branch must predict **all** values after its first `d+1`, with at least two
 such checks per class. Agreement is evidence, not proof of the continuation.
 Wildcard queries are not fitted.
 
-Both commands expose the fit in `--json` as `quasipolynomial` (or `null`).
+To try a known quartic example, run `oeis search A014409 --rank discovery`.
+Catalog discovery uses the stored OEIS offset and selects its model on the training
+prefix **before** checking the final third. For this entry, the two parity branches
+correctly predict seven reserved terms each. Rebuild older ranking caches with `oeis search-index`.
+
+`analyze` and `quasipolynomial` expose the fit in `--json` as `quasipolynomial` (or `null`).
+For catalog search it appears under `evidence.structure.quasipolynomial` when selected.
 For each constituent, coefficient `c[j]` multiplies `binom(m,j)`, where
 `m = (n - first_index) / period`.
 

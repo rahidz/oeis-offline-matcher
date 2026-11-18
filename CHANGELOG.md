@@ -4,7 +4,7 @@
 
 ### Added
 
-- Quasipolynomial formula discovery in `analyze` and the database-free `oeis quasipolynomial` command.
+- Quasipolynomial formula discovery through degree four in catalog discovery rankings, `analyze`, and the database-free `oeis quasipolynomial` command.
 
 - Optional loopback-only browser UI for every CLI workflow, with guided search controls, local job history, health reporting, result cards, and cancellable process-isolated runs.
 - Repeatable `--exclude-id` / `--exclude-ids` filtering across `match`, `tsearch`, `combo`, and `analyze`, plus matching Python API parameters.

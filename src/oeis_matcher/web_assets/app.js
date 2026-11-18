@@ -338,7 +338,7 @@
       main.append(components);
     }
 
-    const expression = row.explanation || row.expression || row.symbolic || row.transform || row.transform_desc;
+    const expression = row.explanation || row.expression || row.symbolic || row.transform || row.transform_desc || row.evidence?.structure?.quasipolynomial?.formula;
     if (expression && expression !== title.textContent) main.append(node("p", "expression", expression));
     if (row.symbolic && row.symbolic !== expression) main.append(node("p", "formula", row.symbolic));
     const meta = [];

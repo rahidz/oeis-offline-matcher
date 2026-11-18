@@ -5,6 +5,13 @@ from fractions import Fraction
 from oeis_matcher import interestingness
 from oeis_matcher.interestingness import score_sequence
 
+A014409_TERMS = [
+    0, 2, 8, 21, 49, 93, 171, 278, 446, 660, 970, 1347, 1863, 2471,
+    3269, 4188, 5356, 6678, 8316, 10145, 12365, 14817, 17743, 20946,
+    24714, 28808, 33566, 38703, 44611, 50955, 58185, 65912, 74648,
+    83946, 94384, 105453, 117801, 130853, 145331, 160590, 177430, 195132,
+]
+
 
 def fibonacci(count=30):
     terms = [0, 1]
@@ -47,6 +54,50 @@ def test_polynomial_and_factorial_models():
         assert evidence["validated"]
         assert evidence["model"] == name
         assert evidence["description_bits"] < evidence["literal_bits"]
+
+
+def test_quartic_quasipolynomial_predicts_a014409_and_keeps_failed_prediction_frozen():
+    clean = score_sequence({"terms": A014409_TERMS, "offset0": 1})
+    assert clean["discovery"] > 0
+    structure = clean["evidence"]["structure"]
+    assert structure["model"] == "quasipolynomial period 2"
+    assert structure["validated"]
+    assert structure["train_terms"] == 28
+    assert structure["holdout_passed"] == structure["holdout_terms"] == 14
+    fit = structure["quasipolynomial"]
+    assert (fit["period"], fit["index_origin"], fit["min_holdout_terms_per_class"]) == (2, 1, 7)
+    branches = {c["residue"]: c for c in fit["constituents"]}
+    assert (branches[0]["first_index"], branches[1]["first_index"]) == (2, 1)
+    assert branches[0]["degree"] == branches[1]["degree"] == 4
+    assert "a(2m + 1)" in fit["formula"] and "a(2m + 2)" in fit["formula"]
+    for n, term in enumerate(A014409_TERMS, 1):
+        branch = branches[n % 2]
+        m = (n - branch["first_index"]) // 2
+        assert sum(c * math.comb(m, k) for k, c in enumerate(branch["coefficients"])) == term
+    parameters = [2, 4, *branches[1]["coefficients"], 4, *branches[0]["coefficients"]]
+    assert structure["parameters"] == list(map(str, parameters))
+    assert structure["description_bits"] == 8 + sum(2 * abs(p).bit_length() + 2 for p in parameters)
+
+    corrupted = score_sequence({"terms": [*A014409_TERMS[:-1], A014409_TERMS[-1] + 1], "offset0": 1})
+    failed = corrupted["evidence"]["structure"]
+    assert corrupted["discovery"] == 0
+    assert failed["model"] == structure["model"]
+    assert failed["parameters"] == structure["parameters"]
+    assert failed["quasipolynomial"] == fit
+    assert failed["holdout_passed"] == 13
+    assert failed["status"] == "held-out prediction failed"
+    assert not failed["validated"]
+
+
+def test_quasipolynomial_requires_two_external_checks_in_every_class():
+    terms = [0, 1, 4] * 6
+    short = score_sequence({"terms": terms[:15]})["evidence"]["structure"]
+    assert short["holdout_terms"] == 5
+    assert "quasipolynomial" not in short
+    adequate = score_sequence({"terms": terms[:16]})["evidence"]["structure"]
+    assert adequate["validated"]
+    assert adequate["quasipolynomial"]["period"] == 3
+    assert adequate["quasipolynomial"]["min_holdout_terms_per_class"] == 2
 
 
 def test_short_sequence_does_not_claim_prediction():

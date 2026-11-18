@@ -55,7 +55,8 @@ def test_requires_two_holdouts_in_every_class_and_checks_the_tail():
 
 def test_rejects_wildcards_and_models_outside_search_bounds():
     assert detect_quasipolynomial([0, 1, None, 3, 4, 5, 6, 7]) is None
-    assert detect_quasipolynomial([n**4 for n in range(80)]) is None
+    assert detect_quasipolynomial([n**4 for n in range(80)])["formula"] == "a(m) = m^4"
+    assert detect_quasipolynomial([n**5 for n in range(80)]) is None
     assert detect_quasipolynomial([n % 9 for n in range(80)]) is None
 
 

@@ -2325,6 +2325,8 @@ def _main(argv=None):
                 print(f"{row['position']:>3}. {row['id']}  discovery={row['discovery']:.2f}  notability={row['notability']:.2f}  balanced={row['balanced']:.2f}  {row['name'] or ''}")
                 structure = row["evidence"]["structure"]
                 print(f"     {structure['model'] or structure['status']}; held-out {structure['holdout_passed']}/{structure['holdout_terms']}; domain hints: {', '.join(row['evidence']['connections']['families']) or 'none'}")
+                if fit := structure.get("quasipolynomial"):
+                    print(f"     {fit['formula']}")
             if result["diagnostics"]["hint"]:
                 print(result["diagnostics"]["hint"])
         return 0

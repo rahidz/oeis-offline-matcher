@@ -16,7 +16,9 @@ plus denominator, including denominator 1. It is not an actual bitstream.
 Nontriviality is .25 for constant/linear/geometric models and 1 otherwise.
 All models are fitted on the first two thirds of at most 48 terms; at least
 three untouched terms must all match. Families tried: degree<=4 polynomials,
-order<=3 homogeneous rational recurrences, and affine rational term ratios.
+order<=3 homogeneous rational recurrences, affine rational term ratios, and
+period 2..8 quasipolynomials of degree<=4 with at least two untouched terms
+per residue class.
 These are bounded probes, not a test of all possible mathematical structure.
 
 Notability = 45*core + 10*nice + 30*log1p(inbound)/log(1001)
@@ -34,8 +36,11 @@ import math
 import re
 from fractions import Fraction
 from itertools import pairwise
+from math import comb
 
-SCORING_VERSION = "3"
+from .quasipolynomial import MIN_HOLDOUT, detect_quasipolynomial
+
+SCORING_VERSION = "4"
 
 DOMAINS = {
     "combinatorics": r"\b(?:permutations?|partitions?|combinations?|polyomino\w*|tilings?|trees?|graphs?)\b",
@@ -124,6 +129,37 @@ def _models(train: list[int], count: int):
                 yield "affine term ratio", [slope, intercept, train[0]], generated, slope == 0
 
 
+def _quasipolynomial_model(train: list[int], count: int, index_origin: int):
+    # Every residue in a contiguous suffix of length h occurs at least h//p times.
+    max_period = (count - len(train)) // MIN_HOLDOUT
+    if max_period < 2:
+        return None
+    fit = detect_quasipolynomial(train, index_origin=index_origin)
+    if fit is None or not 2 <= fit["period"] <= max_period:
+        return None
+    period = fit["period"]
+    branches = sorted(fit["constituents"], key=lambda c: c["first_index"])
+    coefficients = [branch["coefficients"] for branch in branches]
+    # Degrees delimit the coefficient lists; first-index order needs no
+    # additional parameter for the catalog offset when replaying the terms.
+    parameters = [period]
+    for branch in coefficients:
+        parameters.extend([len(branch) - 1, *branch])
+    generated = []
+    for i in range(count):
+        m, branch = divmod(i, period)
+        generated.append(sum(c * comb(m, k) for k, c in enumerate(coefficients[branch])))
+    evidence = {
+        "period": period, "index_origin": fit["index_origin"], "formula": fit["formula"],
+        "constituents": [
+            {key: branch[key] for key in ("residue", "first_index", "degree", "coefficients", "formula")}
+            for branch in fit["constituents"]
+        ],
+        "min_holdout_terms_per_class": (count - len(train)) // period,
+    }
+    return f"quasipolynomial period {period}", parameters, generated, False, evidence
+
+
 def score_sequence(record: dict) -> dict:
     terms = record.get("terms", [])[:48]
     train_count = len(terms) * 2 // 3
@@ -139,12 +175,17 @@ def score_sequence(record: dict) -> dict:
     savings = validation = 0.0
     nontriviality = 1.0
     if len(terms) >= 9 and all(abs(value).bit_length() <= 4096 for value in terms):
-        candidates = []
-        for name, parameters, generated, trivial in _models(terms[:train_count], len(terms)):
-            cost = 8 + sum(_bits(value) for value in parameters)
-            candidates.append((cost, name, parameters, generated, trivial))
+        train = terms[:train_count]
+        models = [(*model, None) for model in _models(train, len(terms))]
+        quasipolynomial = _quasipolynomial_model(train, len(terms), record.get("offset0") or 0)
+        if quasipolynomial is not None:
+            models.append(quasipolynomial)
+        candidates = [
+            (8 + sum(_bits(value) for value in parameters), name, parameters, generated, trivial, evidence)
+            for name, parameters, generated, trivial, evidence in models
+        ]
         if candidates:
-            cost, name, parameters, generated, trivial = min(candidates, key=lambda model: model[:2])
+            cost, name, parameters, generated, trivial, evidence = min(candidates, key=lambda model: model[:2])
             passed = sum(a == b for a, b in zip(generated[train_count:], terms[train_count:]))
             failed = len(generated) != len(terms) or passed != holdout_count
             savings = max(0.0, 1.0 - cost / literal_bits) if not failed and literal_bits else 0.0
@@ -155,6 +196,8 @@ def score_sequence(record: dict) -> dict:
                 holdout_passed=passed, validated=not failed, description_bits=cost,
                 savings=round(savings, 4), status="validated on held-out terms" if not failed else "held-out prediction failed",
             )
+            if evidence is not None:
+                structure["quasipolynomial"] = evidence
     elif len(terms) >= 9:
         structure["status"] = "terms exceed 4096-bit probe limit"
 
