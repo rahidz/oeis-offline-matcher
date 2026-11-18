@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import heapq
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-import time
-import heapq
-from typing import Callable, List
 
 from .matcher import candidate_sequences
-from .models import SequenceQuery, SequenceRecord
-from .similarity import correlation, mse_after_scale_offset
+from .models import MatchEvidence, SequenceQuery, SequenceRecord
+from .search_cursor import SearchCursor
+from .similarity import affine_similarity
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,18 @@ class ScoredCandidate:
     mse: float
     scale: float
     offset: float
+    evidence: MatchEvidence
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.record.id,
+            "name": self.record.name,
+            "corr": self.corr,
+            "mse": self.mse,
+            "scale": self.scale,
+            "offset": self.offset,
+            "evidence": self.evidence,
+        }
 
 
 def rank_candidates_for_query(
@@ -26,7 +39,7 @@ def rank_candidates_for_query(
     *,
     top_k: int = 50,
     min_len: int | None = None,
-    use_prefix_index: bool = True,
+    use_prefix_index: bool = False,
     loosen_nonzero: bool = False,
     min_corr: float | None = None,
     max_mse: float | None = None,
@@ -35,13 +48,12 @@ def rank_candidates_for_query(
     deadline_s: float | None = None,
     time_fn: Callable[[], float] = time.perf_counter,
     candidate_limit: int | None = None,
-) -> List[ScoredCandidate]:
+    cursor: SearchCursor | None = None,
+) -> list[ScoredCandidate]:
     """
-    Filter candidates by invariants, then rank by correlation and MSE after scale/offset fit.
+    Rank by covered overlap and affine fit/prediction quality, then correlation and MSE.
     """
-    if deadline_s is not None and time_fn() >= deadline_s:
-        return []
-    if any(t is None for t in query.terms):
+    if not query.terms or any(t is None for t in query.terms):
         return []
     try:
         top_k = int(top_k)
@@ -49,28 +61,45 @@ def rank_candidates_for_query(
         top_k = 0
     if top_k <= 0:
         return []
+    last_id = cursor.resume[0] if cursor and cursor.resume else None
+    checked = cursor.checks if cursor else 0
+    remaining = None if candidate_limit is None else max(0, candidate_limit - checked)
     seq_iter = candidate_sequences(
         db_path,
         query,
         use_prefix_index=use_prefix_index,
         loosen_nonzero=loosen_nonzero,
+        affine_compatible=True,
         variance_band=variance_band,
         growth_band=growth_band,
-        limit=candidate_limit,
+        limit=remaining,
+        after_id=last_id,
     )
     q_terms = query.terms
     # Keep only the top-k candidates as we stream, to avoid holding/sorting O(N)
     # candidates for wide filters.
-    heap: list[tuple[tuple[float, float, str], ScoredCandidate]] = []
+    heap: list[tuple[tuple[float, int, float, float, int], ScoredCandidate]] = []
+
+    if cursor is not None:
+        for item in cursor.matches:
+            row = dict(item["candidate"])
+            record = SequenceRecord(id=row.pop("id"), name=row.pop("name"))
+            heap.append((tuple(item["key"]), ScoredCandidate(record=record, **row)))
+        heapq.heapify(heap)
+        cursor.get_matches = lambda: ({"key": key, "candidate": cand.to_dict()} for key, cand in heap)
 
     for rec in seq_iter:
-        if deadline_s is not None and time_fn() >= deadline_s:
+        if cursor is not None:
+            if cursor.step((last_id,), deadline_s, time_fn, checked):
+                break
+            last_id = rec.id
+            checked += 1
+        elif deadline_s is not None and time_fn() >= deadline_s:
             break
-        if min_len and rec.length < min_len:
+        if not rec.terms or (min_len and rec.length < min_len):
             continue
         try:
-            mse, a, b = mse_after_scale_offset(q_terms, rec.terms)
-            corr_val = correlation(q_terms, rec.terms)
+            corr_val, mse, a, b, evidence, quality = affine_similarity(q_terms, rec.terms)
         except OverflowError:
             # Extremely large magnitudes can overflow float ops; skip such candidates.
             continue
@@ -78,9 +107,9 @@ def rank_candidates_for_query(
             continue
         if max_mse is not None and mse > max_mse:
             continue
-        cand = ScoredCandidate(record=rec, corr=corr_val, mse=mse, scale=a, offset=b)
-        # Higher corr is better; lower mse is better; break ties by id for determinism.
-        key = (float(corr_val), -float(mse), rec.id)
+        cand = ScoredCandidate(record=rec, corr=corr_val, mse=mse, scale=a, offset=b, evidence=evidence)
+        # A-numbers sort by numeric id; lower ids win exact ties.
+        key = (quality, evidence.get("holdout_matched", 0), corr_val, -mse, -int(rec.id[1:]))
         item = (key, cand)
         if len(heap) < top_k:
             heapq.heappush(heap, item)
@@ -88,6 +117,4 @@ def rank_candidates_for_query(
         if item[0] > heap[0][0]:
             heapq.heapreplace(heap, item)
 
-    out = [c for _, c in heap]
-    out.sort(key=lambda c: (-c.corr, c.mse, c.record.id))
-    return out[:top_k]
+    return [candidate for _, candidate in sorted(heap, key=lambda item: item[0], reverse=True)]

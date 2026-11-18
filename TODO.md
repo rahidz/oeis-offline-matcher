@@ -219,6 +219,19 @@ v1.0 decision: same-process threads regressed the representative workload and a 
 
 ---
 
+## Research workflow: validation and discovery
+
+- [x] Show checked/supplied terms, agreement or first disagreement, and genuine reserved predictions on results; use evidence in ranking and similarity candidate selection.
+- [x] Retrieve and exactly verify arbitrary rational affine relations with indexed 5-, 8-, and 16-term signatures at shifted starts.
+- [x] Recommend distinguishing future terms across exact, combination and formula hypotheses, including cost-aware choices.
+- [x] Extend promising candidates with local b-files and find whole windows deep inside them, checking repeated anchor occurrences.
+- [x] Repair SymPy closed-form substitution and use the guesser's one-based index.
+- [x] Report independent formulas with seeds, held-out predictions and continuations: rational ratios, polynomial-coefficient recurrences and eventual quasipolynomials.
+- [x] Surface specific contribution leads: unrecorded formulas, unexplained validated tails and missing relationship cross-references.
+- [x] Save complete investigations and compare new terms against saved explanations, retaining notes and ruled-out candidates.
+- [x] Resume within expensive stages and reserve wider search at max even after an early hit.
+- [ ] Run a reproducible blind transform/combination benchmark against the full local snapshot with withheld terms, corruption/noise controls, top-five recovery and latency.
+
 ## Stretch Track (Post-v1.0 or Time-Permitting)
 
 - [x] Add shared CLI/API/UI catalog search for text, keywords, A-numbers, term patterns, and combined filters; separate explainable discovery/notability scores with balanced ranking and pagination.

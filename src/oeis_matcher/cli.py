@@ -494,6 +494,46 @@ def _fmt_formula(text: str | None, max_len: int = 200) -> str:
     return clean
 
 
+def _fmt_match_evidence(evidence: MatchEvidence | None) -> str:
+    if evidence is None:
+        return ""
+    if evidence["comparison_space"] == "transformed_query":
+        out = f" {evidence['compared_terms']} transformed terms checked from {evidence['query_terms']} supplied"
+    else:
+        out = f" checked={evidence['checked_terms']}/{evidence['query_terms']}"
+    out += f" {evidence['agreement']}"
+    if "first_disagreement" in evidence:
+        out += f" first mismatch at index {evidence['first_disagreement']} (0-based)"
+    if evidence.get("holdout_terms"):
+        out += (
+            f" holdout={evidence['holdout_matched']}/{evidence['holdout_terms']} exact"
+            f" (fit={evidence['fit_terms']})"
+        )
+    return out
+
+
+def _fmt_similarity_line(row: dict) -> str:
+    return (
+        f"  {row['id']}{_fmt_match_evidence(row.get('evidence'))}"
+        f" corr={row['corr']:.3f} mse={row['mse']:.3g} "
+        f"scale={row['scale']:.3g} offset={row['offset']:.3g} - {row['name']}"
+    )
+
+
+def _fmt_combo_line(match: CombinationMatch, *, show_coeffs: bool = False) -> str:
+    names = [f"{seq_id}{' - ' + name if name else ''}" for seq_id, name in zip(match.ids, match.names)]
+    coeffs = f" coeffs={','.join(_fmt_coeff_json(c) for c in match.coeffs)}" if show_coeffs else ""
+    terms = ""
+    if match.component_terms:
+        terms = "".join(f" terms{i + 1}={_fmt_terms(values)}" for i, values in enumerate(match.component_terms))
+    if match.combined_terms:
+        terms += f" result={_fmt_terms(match.combined_terms)}"
+    return (
+        f"  {match.expression} len={match.length}{_fmt_match_evidence(match.evidence)}"
+        f"{coeffs} score={match.score:.2f} [{'; '.join(names)}]{terms}"
+    )
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -534,6 +574,7 @@ def _checkpoint_context(args, *, query_terms: list[int | None], db_path: Path) -
         "as_json",
         "stream",
         "timings",
+        "time_cap",
     }
     arg_ctx: dict[str, object] = {}
     for key, val in vars(args).items():
@@ -546,6 +587,7 @@ def _checkpoint_context(args, *, query_terms: list[int | None], db_path: Path) -
         arg_ctx[key] = _json_compatible(val)
     return {
         "cmd": "analyze",
+        "cursor_format": 1,
         "query_terms": list(query_terms),
         "db": _db_marker(db_path),
         "args": arg_ctx,
@@ -614,6 +656,8 @@ def _matches_from_checkpoint(rows: list[dict]) -> list:
         if not isinstance(row, dict):
             continue
         try:
+            if row.get("seq_offset") is not None:
+                row = {**row, "seq_offset": tuple(row["seq_offset"])}
             out.append(Match(**row))
         except TypeError:
             continue
@@ -658,6 +702,8 @@ def _combo_to_checkpoint(m) -> dict:
         row["combined_terms"] = list(m.combined_terms)
     if m.candidate_provenance is not None:
         row["candidate_provenance"] = [list(rs) for rs in m.candidate_provenance]
+    if m.evidence is not None:
+        row["evidence"] = m.evidence
     return row
 
 
@@ -690,6 +736,7 @@ def _combo_from_checkpoint(row: dict) -> CombinationMatch | None:
                 if candidate_provenance is not None
                 else None
             ),
+            evidence=row.get("evidence"),
         )
     except (TypeError, ValueError):
         return None
@@ -725,7 +772,7 @@ from .analysis import (
 )
 from .build_index import build_index
 from .matcher import match_exact_db
-from .models import CombinationMatch, Match, SequenceRecord
+from .models import CombinationMatch, Match, MatchEvidence, SequenceRecord
 from .serialization import SCHEMA_VERSION, combination_to_dict, format_coefficient as _fmt_coeff_json
 from .ranking import rank_candidates_for_query
 from .candidates import get_candidate_bucket
@@ -736,7 +783,7 @@ from .sync import DEFAULT_NAMES_URL, DEFAULT_OEISDATA_REPO, DEFAULT_STRIPPED_URL
 from .storage import ensure_db_indexes, get_sequence_by_id, iter_sequences
 from .freshness import build_status_report, update_build_metadata, update_sync_metadata
 from .explanation_ranking import parse_family_quotas
-from .bfiles import build_bfile_index, fetch_bfiles, search_bfile_index
+from .bfiles import build_bfile_index, fetch_bfiles, search_bfile_index, search_bfile_windows
 from . import __version__
 
 
@@ -747,6 +794,7 @@ def _run_combo_command(args) -> int:
     t_start = time.perf_counter()
     stream_text = bool(getattr(args, "stream", False) and not args.as_json)
     time_budget_exhausted = False
+    expanded_pair_reserve = 0.0
 
     def _elapsed_s() -> float:
         return time.perf_counter() - t_start
@@ -756,7 +804,7 @@ def _run_combo_command(args) -> int:
         if total is None:
             return None
         try:
-            return max(0.0, float(total) - _elapsed_s())
+            return max(0.0, float(total) - expanded_pair_reserve - _elapsed_s())
         except (TypeError, ValueError):
             return None
 
@@ -785,6 +833,14 @@ def _run_combo_command(args) -> int:
         return 2
     db_path = Path(args.db)
     coeffs = _parse_int_list(args.coeffs)
+    expanded_cap = args.expanded_max_time if args.expanded_max_time and args.expanded_max_time > 0 else None
+    expand_at_max = args.preset == "max" and args.expanded and args.limit > 0 and (
+        len(query.terms) >= max(5, query.min_match_length) and all(term is not None for term in query.terms)
+    )
+    if expand_at_max and args.total_max_time is not None:
+        expanded_pair_reserve = args.total_max_time / 4
+        if expanded_cap is not None:
+            expanded_pair_reserve = min(expanded_pair_reserve, expanded_cap)
     excluded_ids = set(_parse_oeis_ids(args.exclude_ids))
     triple_candidates = args.triple_candidates or args.candidates
     cap = max(args.candidates, triple_candidates)
@@ -861,29 +917,9 @@ def _run_combo_command(args) -> int:
     if args.total_max_time is not None and _remaining_s() == 0:
         time_budget_exhausted = True
 
-    def _fmt_combo_line(m, *, show_coeffs: bool = True) -> str:
-        if len(m.ids) == 2:
-            n1 = f" - {m.names[0]}" if m.names[0] else ""
-            n2 = f" - {m.names[1]}" if m.names[1] else ""
-            extra = ""
-            if m.component_terms:
-                extra = f" terms1={_fmt_terms(m.component_terms[0])} terms2={_fmt_terms(m.component_terms[1])}"
-            if m.combined_terms:
-                extra += f" result={_fmt_terms(m.combined_terms)}"
-            coeffs_disp = ",".join(_fmt_coeff_json(c) for c in m.coeffs)
-            coeffs_txt = f" coeffs={coeffs_disp}" if show_coeffs else ""
-            return f"  {m.expression} len={m.length}{coeffs_txt} score={m.score:.2f} [{m.ids[0]}{n1}; {m.ids[1]}{n2}]{extra}"
-        name_parts = [f"{id_}{' - ' + nm if nm else ''}" for id_, nm in zip(m.ids, m.names)]
-        extra = ""
-        if m.component_terms:
-            extra = " " + " ".join(f"terms{i+1}={_fmt_terms(ts)}" for i, ts in enumerate(m.component_terms))
-        if m.combined_terms:
-            extra += f" result={_fmt_terms(m.combined_terms)}"
-        return f"  {m.expression} len={m.length} score={m.score:.2f} [{'; '.join(name_parts)}]{extra}"
-
     combos = []
     modclass_matches = []
-    need_expanded_pairs = False
+    need_expanded_pairs = expand_at_max
     if not time_budget_exhausted:
         t1 = time.perf_counter()
         if stream_text:
@@ -1113,38 +1149,36 @@ def _run_combo_command(args) -> int:
             if args.total_max_time is not None and _remaining_s() == 0:
                 time_budget_exhausted = True
 
-    if need_expanded_pairs and not combos and not time_budget_exhausted and (args.total_max_time is None or _remaining_s() > 0):
-        if len(query.terms) < 5:
+    expanded_pair_reserve = 0.0
+    if need_expanded_pairs:
+        exp_time = _cap_by_total(expanded_cap)
+        if exp_time is None or exp_time > 0:
+            t1e = time.perf_counter()
             if stream_text:
                 print("\nExpanded pair combinations:", flush=True)
-                print("  (expanded DB-wide search needs >= 5 terms; skipping)", flush=True)
-        else:
-            exp_time = args.expanded_max_time if args.expanded_max_time and args.expanded_max_time > 0 else None
-            exp_time = _cap_by_total(exp_time)
-            if exp_time is None or exp_time > 0:
-                t1e = time.perf_counter()
-                if stream_text:
-                    print("\nExpanded pair combinations:", flush=True)
-                combos = search_two_sequence_combinations_expanded(
-                    query,
-                    db_path,
-                    coeffs=coeffs,
+            expanded_matches = search_two_sequence_combinations_expanded(
+                query,
+                db_path,
+                coeffs=coeffs,
+                limit=args.limit,
+                max_shift=args.max_shift,
+                max_time_s=exp_time,
+                snippet_len=snip,
+                min_score=args.min_score,
+                max_complexity=args.max_complexity,
+                exclude_ids=excluded_ids,
+                on_match=(lambda m: print(_fmt_combo_line(m, show_coeffs=True), flush=True)) if stream_text else None,
+            )
+            if expanded_matches:
+                combos = [match for _, match in merge_combination_families(
+                    {"linear_pair": [*combos, *_attach_combo_candidate_provenance(expanded_matches, candidate_provenance)]},
                     limit=args.limit,
-                    max_shift=args.max_shift,
-                    max_time_s=exp_time,
-                    snippet_len=snip,
-                    min_score=args.min_score,
-                    max_complexity=args.max_complexity,
-                    exclude_ids=excluded_ids,
-                    on_match=(lambda m: print(_fmt_combo_line(m, show_coeffs=True), flush=True)) if stream_text else None,
-                )
-                combos = _attach_combo_candidate_provenance(combos, candidate_provenance)
-                if args.timings:
-                    timings["expanded_pair_ms"] = 1000 * (time.perf_counter() - t1e)
-            if stream_text and not combos:
+                )]
+            elif stream_text:
                 print("  (none)", flush=True)
-            if args.total_max_time is not None and _remaining_s() == 0:
-                time_budget_exhausted = True
+            if args.timings:
+                timings["expanded_pair_ms"] = 1000 * (time.perf_counter() - t1e)
+    time_budget_exhausted = time_budget_exhausted or _remaining_s() == 0
     if args.as_json:
         if args.timings:
             timings["total_ms"] = 1000 * (time.perf_counter() - t_start)
@@ -1238,57 +1272,17 @@ def _run_combo_command(args) -> int:
                 print("No combinations found. Tip: try --expanded or --preset max.")
             else:
                 print("No combinations found.")
-        for m in combos:
-            n1 = f" - {m.names[0]}" if m.names[0] else ""
-            n2 = f" - {m.names[1]}" if m.names[1] else ""
-            extra = ""
-            if m.component_terms:
-                t1 = _fmt_terms(m.component_terms[0])
-                t2 = _fmt_terms(m.component_terms[1])
-                extra = f" terms1={t1} terms2={t2}"
-            if m.combined_terms:
-                extra += f" result={_fmt_terms(m.combined_terms)}"
-            print(f"{m.expression} len={m.length} score={m.score:.2f} [{m.ids[0]}{n1}; {m.ids[1]}{n2}]{extra}")
-        if modclass_matches:
-            print("\nMod-class combinations:")
-            for m in modclass_matches:
-                name_parts = [f"{id_}{f' - {nm}' if nm else ''}" for id_, nm in zip(m.ids, m.names)]
-                extra = ""
-                if m.component_terms:
-                    extra = " " + " ".join(f"terms{i+1}={_fmt_terms(ts)}" for i, ts in enumerate(m.component_terms))
-                if m.combined_terms:
-                    extra += f" result={_fmt_terms(m.combined_terms)}"
-                print(f"{m.expression} len={m.length} score={m.score:.2f} [{'; '.join(name_parts)}]{extra}")
-        if triples:
-            print("\nTriple combinations:")
-            for m in triples:
-                name_parts = [f"{id_}{f' - {nm}' if nm else ''}" for id_, nm in zip(m.ids, m.names)]
-                extra = ""
-                if m.component_terms:
-                    extra = " " + " ".join(f"terms{i+1}={_fmt_terms(ts)}" for i, ts in enumerate(m.component_terms))
-                if m.combined_terms:
-                    extra += f" result={_fmt_terms(m.combined_terms)}"
-                print(f"{m.expression} len={m.length} score={m.score:.2f} [{'; '.join(name_parts)}]{extra}")
-        if pointwise_matches:
-            print("\nPointwise combinations:")
-            for m in pointwise_matches:
-                name_parts = [f"{id_}{f' - {nm}' if nm else ''}" for id_, nm in zip(m.ids, m.names)]
-                extra = ""
-                if m.component_terms:
-                    extra = f" terms1={_fmt_terms(m.component_terms[0])} terms2={_fmt_terms(m.component_terms[1])}"
-                if m.combined_terms:
-                    extra += f" result={_fmt_terms(m.combined_terms)}"
-                print(f"{m.expression} len={m.length} score={m.score:.2f} [{'; '.join(name_parts)}]{extra}")
-        if conv_matches:
-            print("\nConvolution combinations:")
-            for m in conv_matches:
-                name_parts = [f"{id_}{f' - {nm}' if nm else ''}" for id_, nm in zip(m.ids, m.names)]
-                extra = ""
-                if m.component_terms:
-                    extra = f" terms1={_fmt_terms(m.component_terms[0])} terms2={_fmt_terms(m.component_terms[1])}"
-                if m.combined_terms:
-                    extra += f" result={_fmt_terms(m.combined_terms)}"
-                print(f"{m.expression} len={m.length} score={m.score:.2f} [{'; '.join(name_parts)}]{extra}")
+        for heading, matches in (
+            (None, combos),
+            ("Mod-class combinations", modclass_matches),
+            ("Triple combinations", triples),
+            ("Pointwise combinations", pointwise_matches),
+            ("Convolution combinations", conv_matches),
+        ):
+            if heading and matches:
+                print(f"\n{heading}:")
+            for match in matches:
+                print(_fmt_combo_line(match).lstrip())
         if time_budget_exhausted:
             print("\n(Time budget reached; stopping early.)")
         if args.timings:
@@ -1298,6 +1292,13 @@ def _run_combo_command(args) -> int:
                 print(f"  {k}: {v:.1f}")
     return 0
 
+
+
+def _term_costs(text: str) -> dict[int, float]:
+    try:
+        return {int(index): float(cost) for index, cost in (pair.split(":") for pair in text.split(","))}
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected comma-separated index:cost pairs") from exc
 
 
 def _run_analyze_command(args) -> int:
@@ -1312,6 +1313,13 @@ def _run_analyze_command(args) -> int:
         return 2
 
     db_path = Path(args.db)
+    run_context = {
+        "matcher_version": __version__,
+        "snapshot": _db_marker(db_path.resolve()),
+        "bfile_manifest": _db_marker(Path(args.bfile_db or db_path.with_name("bfiles.db")).resolve()),
+        "sequence_text": args.sequence,
+        "options": {key: _json_compatible(value) for key, value in vars(args).items() if key != "sequence"},
+    } if args.as_json else None
     explicit_excluded_ids = set(_parse_oeis_ids(args.exclude_ids))
     snippet_len = _choose_snippet_len(query.terms, args.show_terms)
     extras = _parse_extra_transforms(args.extra_transforms)
@@ -1376,7 +1384,7 @@ def _run_analyze_command(args) -> int:
         index_power_values=extras["index_power_values"],
     )
 
-    def transform_runner(max_time, callback):
+    def transform_runner(max_time, callback, cursor, time_fn):
         return search_transform_matches(
             query,
             db_path,
@@ -1386,6 +1394,8 @@ def _run_analyze_command(args) -> int:
             snippet_len=snippet_len,
             full_scan=args.preset in ("deep", "max"),
             max_time_s=max_time,
+            cursor=cursor,
+            time_fn=time_fn,
             min_score=args.transform_min_score,
             max_complexity=args.transform_max_complexity,
             variance_band=args.variance_band,
@@ -1419,6 +1429,10 @@ def _run_analyze_command(args) -> int:
                 checkpoint_state = None
 
     checkpoint_names = {"combination": "combo"}
+    combo_stages = {
+        "combination", "triple", "modclass", "pointwise", "convolution",
+        "expanded_pair", "expanded_triple", "expanded_pointwise",
+    }
 
     def cache_get(stage: str) -> dict | None:
         stored_stage = checkpoint_names.get(stage, stage)
@@ -1426,10 +1440,11 @@ def _run_analyze_command(args) -> int:
         if row is None:
             return None
         resumed_stages.append(stored_stage)
-        if stage in {"exact", "transform"}:
-            return {**row, "matches": _matches_from_checkpoint(list(row.get("matches") or []))}
-        if stage in {"combination", "triple", "modclass", "pointwise", "convolution"}:
-            return {**row, "matches": _combos_from_checkpoint(list(row.get("matches") or []))}
+        decode = _matches_from_checkpoint if stage in {"exact", "transform"} else (
+            _combos_from_checkpoint if stage in combo_stages else None
+        )
+        if decode is not None:
+            return {**row, **{key: decode(row[key]) for key in ("matches", "preview") if key in row}}
         return row
 
     def cache_put(stage: str, payload: dict) -> None:
@@ -1437,13 +1452,15 @@ def _run_analyze_command(args) -> int:
             return
         stored_stage = checkpoint_names.get(stage, stage)
         row = dict(payload)
-        matches = list(row.get("matches") or [])
-        if stage in {"exact", "transform"}:
-            row["matches"] = _matches_to_checkpoint(matches)
-        elif stage in {"combination", "triple", "modclass", "pointwise", "convolution"}:
-            row["matches"] = [_combo_to_checkpoint(match) for match in matches]
+        for key in ("matches", "preview"):
+            if key in row:
+                if stage in {"exact", "transform"}:
+                    row[key] = _matches_to_checkpoint(row[key])
+                elif stage in combo_stages:
+                    row[key] = [_combo_to_checkpoint(match) for match in row[key]]
         _checkpoint_put(checkpoint_state, stored_stage, row)
-        saved_stages.append(stored_stage)
+        if stored_stage not in saved_stages:
+            saved_stages.append(stored_stage)
         try:
             _write_checkpoint(checkpoint_path, checkpoint_state or {})
         except Exception as exc:
@@ -1510,6 +1527,12 @@ def _run_analyze_command(args) -> int:
         rerank_default_quota=args.rerank_default_quota,
         rerank_quotas=parse_family_quotas(args.rerank_quotas),
         total_max_time=args.total_max_time,
+        prediction_horizon=args.prediction_horizon,
+        term_costs=args.term_costs,
+        max_term_cost=args.max_term_cost,
+        bfile_windows=args.bfile_windows,
+        bfile_db=args.bfile_db,
+        index_origin=args.index_origin,
         collect_timings=args.timings,
         exclude_ids=tuple(sorted(explicit_excluded_ids)),
     )
@@ -1529,19 +1552,9 @@ def _run_analyze_command(args) -> int:
             via = ""
         formula = _fmt_formula(match.formula) if args.show_formula else ""
         return (
-            f"  {match.id} [{match.match_type} @ {match.offset}] len={match.length}"
+            f"  {match.id} [{match.match_type} @ {match.offset}] len={match.length}{_fmt_match_evidence(match.evidence)}"
             f"{name}{via}{score}{snippet}{f' formula={formula}' if formula else ''}"
         )
-
-    def format_combo(match: CombinationMatch, *, show_coeffs: bool = False) -> str:
-        names = [f"{seq_id}{' - ' + name if name else ''}" for seq_id, name in zip(match.ids, match.names)]
-        coeffs = f" coeffs={','.join(_fmt_coeff_json(c) for c in match.coeffs)}" if show_coeffs else ""
-        terms = ""
-        if match.component_terms:
-            terms = " " + " ".join(f"terms{i + 1}={_fmt_terms(values)}" for i, values in enumerate(match.component_terms))
-        if match.combined_terms:
-            terms += f" result={_fmt_terms(match.combined_terms)}"
-        return f"  {match.expression} len={match.length}{coeffs} score={match.score:.2f} [{'; '.join(names)}]{terms}"
 
     stream = bool(args.stream and not args.as_json)
     printed: dict[str, set[tuple]] = {}
@@ -1566,7 +1579,7 @@ def _run_analyze_command(args) -> int:
         if isinstance(value, Match):
             print(format_match(value, transform=stage.startswith("transform")), flush=True)
         else:
-            print(format_combo(value, show_coeffs=stage in {"combination", "expanded_pair"}), flush=True)
+            print(_fmt_combo_line(value, show_coeffs=stage in {"combination", "expanded_pair"}), flush=True)
 
     def on_event(event: AnalysisEvent) -> None:
         nonlocal excluded_ids
@@ -1611,11 +1624,7 @@ def _run_analyze_command(args) -> int:
             if event.stage == "similarity" and values:
                 print("\nSimilarity candidates:", flush=True)
                 for row in values:
-                    print(
-                        f"  {row['id']} corr={float(row['corr']):.3f} mse={float(row['mse']):.3g} "
-                        f"scale={float(row['scale']):.3g} offset={float(row['offset']):.3g} - {row.get('name')}",
-                        flush=True,
-                    )
+                    print(_fmt_similarity_line(row), flush=True)
                 return
             output_stage = "transform" if event.stage == "transform_refine" else event.stage
             if output_stage not in headings:
@@ -1650,14 +1659,47 @@ def _run_analyze_command(args) -> int:
         }
 
     if args.as_json:
+        result.diagnostics["run_context"] = run_context
         print(json.dumps(result.to_dict(show_formula=args.show_formula), indent=2))
         return 0
+
+    if result.formulas:
+        print("\nDiscovered formulas:")
+        for fit in result.formulas:
+            val = fit["validation"]
+            print(f"  {fit['formula']} from n={fit['start_index']}; seeds={fit['seeds']}; "
+                  f"fit on {val['fit_terms']}, predicted {val['holdout_passed']}/{val['holdout_terms']} held out; next {fit['predictions']}")
+    if result.affine_matches:
+        from .affine import format_affine
+        print("\nExact affine matches:")
+        for row in result.affine_matches:
+            print(f"  {format_affine(row)}")
+    if result.bfile_extensions:
+        print("\nB-file validation:")
+        for row in result.bfile_extensions:
+            label = row.get("expression") or row.get("id") or ", ".join(row.get("ids", []))
+            check = f"{row['matched_positions']}/{len(result.query)} supplied terms agree"
+            if mismatch := row["first_disagreement"]:
+                check += (f"; a({args.index_origin + mismatch['query_index']}) predicted "
+                          f"{mismatch['expected']}, supplied {mismatch['observed']}")
+            print(f"  {label}: {check}")
+    if result.bfile_windows is not None:
+        hits = result.bfile_windows["matches"]
+        print("\nB-file windows:", result.bfile_windows.get("reason") or f"{len(hits)} shown")
+        for row in hits:
+            print(f"  {row['id']} at n={row['n']}")
+    if result.next_term and result.next_term["recommendations"]:
+        best = result.next_term["recommendations"][0]
+        labels = {h["id"]: h["label"] for h in result.next_term["hypotheses"]}
+        print(f"\nCompute a({best['index']}) next (cost {best['cost']:g}):")
+        for group in best["groups"]:
+            print(f"  {group['value']}: " + "; ".join(labels[i] for i in group["hypotheses"]))
 
     def print_combo_section(title: str, matches: list[CombinationMatch], *, coeffs: bool = False) -> None:
         if matches:
             print(f"\n{title}:")
             for match in matches:
-                print(format_combo(match, show_coeffs=coeffs))
+                print(_fmt_combo_line(match, show_coeffs=coeffs))
 
     if stream:
         if result.diagnostics.get("time_budget_exhausted"):
@@ -1665,13 +1707,13 @@ def _run_analyze_command(args) -> int:
         if result.ranked_explanations:
             print("\nTop explanations:", flush=True)
             for family, match in result.ranked_explanations:
-                line = format_match(match, transform=True) if family == "transform" else format_combo(match, show_coeffs=family.startswith("linear"))
+                line = format_match(match, transform=True) if family == "transform" else _fmt_combo_line(match, show_coeffs=family.startswith("linear"))
                 print(f"  [{family}] {line.strip()}", flush=True)
     else:
         if result.ranked_explanations:
             print("Top explanations:")
             for family, match in result.ranked_explanations:
-                line = format_match(match, transform=True) if family == "transform" else format_combo(match, show_coeffs=family.startswith("linear"))
+                line = format_match(match, transform=True) if family == "transform" else _fmt_combo_line(match, show_coeffs=family.startswith("linear"))
                 print(f"  [{family}] {line.strip()}")
             print()
         if result.quasipolynomial:
@@ -1689,10 +1731,7 @@ def _run_analyze_command(args) -> int:
         if result.similarity:
             print("\nSimilarity candidates:")
             for row in result.similarity:
-                print(
-                    f"  {row['id']} corr={float(row['corr']):.3f} mse={float(row['mse']):.3g} "
-                    f"scale={float(row['scale']):.3g} offset={float(row['offset']):.3g} - {row.get('name')}"
-                )
+                print(_fmt_similarity_line(row))
         print_combo_section("Combination matches", result.combinations, coeffs=True)
         print_combo_section("Mod-class combinations", result.modclass_combinations or [])
         print_combo_section("Triple combination matches", result.triple_combinations or [])
@@ -1752,6 +1791,18 @@ def _main(argv=None):
     p_search_index.add_argument("--oeisdata", default="data/raw/oeisdata")
     p_search_index.add_argument("--json", action="store_true", dest="as_json")
 
+    from .opportunities import DEFAULT_OEISDATA, DEFAULT_SCAN_LIMIT, KINDS
+
+    p_opportunities = sub.add_parser("opportunities", help="Find concrete research leads backed by local OEIS data.")
+    p_opportunities.add_argument("query", nargs="?", default="*", help="Catalog filter (same syntax as search)")
+    p_opportunities.add_argument("--kind", choices=("all", *KINDS), default="all")
+    p_opportunities.add_argument("--limit", type=int, default=3, help="Maximum leads per kind")
+    p_opportunities.add_argument("--scan-limit", type=int, default=DEFAULT_SCAN_LIMIT, help="Maximum source entries inspected per kind")
+    p_opportunities.add_argument("--before", help="Inspect A-numbers below this exclusive cursor")
+    p_opportunities.add_argument("--db", default=default_db)
+    p_opportunities.add_argument("--oeisdata", default=DEFAULT_OEISDATA, help="Local mirror for entries and b-files")
+    p_opportunities.add_argument("--json", action="store_true", dest="as_json")
+
     def _add_lean_search_flags(p) -> None:
         grp = p.add_mutually_exclusive_group()
         grp.add_argument("--fast", action="store_true", help="Use the fast preset.")
@@ -1770,6 +1821,16 @@ def _main(argv=None):
             metavar="A_NUMBER[,A_NUMBER...]",
             help="Exclude OEIS sequence ids from all results; may be repeated.",
         )
+
+    p_affine = sub.add_parser("affine", help="Find exact scaled, translated, and shifted catalog sequences.")
+    p_affine.add_argument("sequence", help="Comma- or space-separated integers")
+    p_affine.add_argument("--db", default=default_db)
+    p_affine.add_argument("--limit", type=int, default=20)
+    p_affine.add_argument("--json", action="store_true", dest="as_json")
+    _add_exclude_ids_argument(p_affine)
+    p_affine_index = sub.add_parser("affine-index", help="Build affine lookup signatures for the SQLite catalog.")
+    p_affine_index.add_argument("--db", default=default_db)
+    p_affine_index.add_argument("--json", action="store_true", dest="as_json")
 
     p_build = sub.add_parser("build-index", help="Build SQLite index from OEIS raw exports.")
     p_build.add_argument("--stripped", default=default_stripped, help="Path to stripped.gz")
@@ -1849,6 +1910,15 @@ def _main(argv=None):
     p_bsearch.add_argument("--max-time", type=float, help="Abort an uncached raw scan after this many seconds")
     p_bsearch.add_argument("--refresh-cache", action="store_true", help="Rescan even if this value is cached")
     p_bsearch.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+
+    p_bwindow = sub.add_parser("bwindow", help="Search exact contiguous windows in local b-files.")
+    p_bwindow.add_argument("terms", help="Comma- or space-separated integers")
+    p_bwindow.add_argument("--db", default="data/processed/bfiles.db", help="Manifest built by oeis bindex")
+    p_bwindow.add_argument("--oeis-db", default=default_db, help="Main database for names and popularity")
+    p_bwindow.add_argument("--limit", type=int, default=20, help="Maximum matches to print")
+    p_bwindow.add_argument("--threads", type=int, default=0, help="ripgrep worker count (0=automatic)")
+    p_bwindow.add_argument("--max-time", type=float, default=120, help="Scan time limit in seconds")
+    p_bwindow.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
 
     p_opt = sub.add_parser("optimize-db", help="Create missing SQLite indexes for faster searches (one-time).")
     p_opt.add_argument("--db", default=default_db, help="SQLite index path")
@@ -2053,6 +2123,12 @@ def _main(argv=None):
     p_analyze.add_argument("--subsequence", action="store_true", help="Allow subsequence matches")
     p_analyze.add_argument("--limit", type=int, default=default_limit, help="Max exact matches")
     p_analyze.add_argument("--tlimit", type=int, default=default_limit, help="Max transform matches")
+    p_analyze.add_argument("--prediction-horizon", type=int, default=5, help="How many future indices to compare (0 disables, maximum 64)")
+    p_analyze.add_argument("--term-costs", type=_term_costs, help="Compute costs for future indices: INDEX:COST,... (default cost 1)")
+    p_analyze.add_argument("--max-term-cost", type=float, help="Only recommend indices at or below this cost")
+    p_analyze.add_argument("--index-origin", type=int, default=0, help="Index of the first input term for formulas and predictions")
+    p_analyze.add_argument("--bfile-windows", action="store_true", help="Also search contiguous windows deep in local b-files")
+    p_analyze.add_argument("--bfile-db", help="B-file manifest (default: bfiles.db beside the catalog)")
     p_analyze.add_argument("--min-match-length", type=int, default=3, help="Minimum query length to consider")
     p_analyze.add_argument("--max-depth", type=int, default=2, help="Max transform chain depth")
     p_analyze.add_argument("--scale-values", default="-3,-2,-1,2,3", help="Comma-separated scale factors (exclude 0,1)")
@@ -2183,7 +2259,7 @@ def _main(argv=None):
     p_analyze.add_argument("--transform-min-score", type=float, default=None, help="Minimum score for transform matches")
     p_analyze.add_argument("--transform-max-complexity", type=float, default=None, help="Maximum complexity for transform chains")
     p_analyze.add_argument("--allow-constant-transforms", action="store_true", help="Keep constant transform outputs (default: drop)")
-    p_analyze.add_argument("--checkpoint", default="", help="Path to checkpoint JSON for persisted analyze stage results")
+    p_analyze.add_argument("--checkpoint", default="", help="Path for saving analyze results and in-progress search positions")
     p_analyze.add_argument("--resume", action="store_true", help="Resume from --checkpoint when context is compatible")
     p_analyze.add_argument(
         "--rerank",
@@ -2300,6 +2376,58 @@ def _main(argv=None):
         from .web import serve
 
         serve(host=args.host, port=args.port, open_browser=not args.no_browser)
+        return 0
+
+    if args.cmd == "opportunities":
+        from .opportunities import research_opportunities
+
+        try:
+            result = research_opportunities(
+                args.query, db_path=args.db, kind=args.kind, limit=args.limit, scan_limit=args.scan_limit,
+                before=args.before, oeisdata=args.oeisdata,
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            print(f"opportunities: {exc}", file=sys.stderr)
+            return 2
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+            return 0
+        for lead in result["results"]:
+            print(f"{lead['id']} [{lead['kind']}] {lead['name'] or ''}")
+            print(f"  {lead['reason']}")
+            if lead.get("formula"):
+                print(f"  {lead['formula']}")
+        for kind, scan in result["diagnostics"]["scans"].items():
+            cursor = f"; next: --kind {kind} --before {scan['next_before']}" if scan["next_before"] else ""
+            print(f"{kind}: {scan['found']} leads in {scan['scanned']} entries{cursor}")
+        return 0
+
+    if args.cmd in {"affine", "affine-index"}:
+        from .affine import SIGNATURE_LENGTHS, build_affine_index, format_affine, search_affine
+
+        try:
+            if args.cmd == "affine-index":
+                stats = build_affine_index(args.db)
+                if args.as_json:
+                    print(json.dumps({"schema_version": SCHEMA_VERSION, **stats}, indent=2))
+                else:
+                    print(f"Indexed {stats['signatures']:,} affine signatures in {stats['db']}.")
+            else:
+                terms = [int(token) for token in args.sequence.replace(",", " ").split()]
+                if len(terms) < SIGNATURE_LENGTHS[0] or args.limit <= 0:
+                    raise ValueError(f"expected at least {SIGNATURE_LENGTHS[0]} terms and a positive limit")
+                matches = search_affine(args.db, terms, limit=args.limit, exclude_ids=_parse_oeis_ids(args.exclude_ids),
+                                        include_identity=True, require_index=True)
+                if args.as_json:
+                    print(json.dumps({"schema_version": SCHEMA_VERSION, "query": terms, "affine_matches": matches}, indent=2))
+                elif matches:
+                    for row in matches:
+                        print(format_affine(row))
+                else:
+                    print("No verified affine matches.")
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            print(f"{args.cmd}: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     if args.cmd in {"search", "search-index"}:
@@ -2607,6 +2735,29 @@ def _main(argv=None):
             print(f"... and {extra} more")
         return 0
 
+    if args.cmd == "bwindow":
+        import re
+
+        try:
+            terms = [int(token) for token in re.split(r"[,\s]+", args.terms) if token]
+            result = search_bfile_windows(
+                Path(args.db), terms, oeis_db=Path(args.oeis_db),
+                limit=args.limit, threads=args.threads, max_time_s=args.max_time,
+            )
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+            print(f"bwindow failed: {exc}", file=sys.stderr)
+            return 2
+        if args.as_json:
+            print(json.dumps(result, indent=2))
+            return 0
+        print(f"windows={result['total']} anchor={result['anchor']['value']} scan={result['scan_seconds']:.1f}s")
+        for row in result["matches"]:
+            name = f" - {row['name']}" if row["name"] else ""
+            print(f"{row['rank']:>2}. {row['id']} n={row['n']}..{row['end_n']}{name}")
+        if result["truncated"]:
+            print(f"... and {result['total'] - len(result['matches'])} more")
+        return 0
+
     if args.cmd == "optimize-db":
         db_path = Path(args.db)
         stats = ensure_db_indexes(db_path, analyze=bool(args.analyze))
@@ -2796,23 +2947,14 @@ def _main(argv=None):
                     "match_type": m.match_type,
                     "offset": m.offset,
                     "length": m.length,
+                    "evidence": m.evidence,
                     **({"formula": m.formula} if args.show_formula and m.formula else {}),
                     **({"terms": m.snippet} if m.snippet is not None else {}),
                     **({"score": m.score} if m.score is not None else {}),
                 }
                 for m in matches
             ]
-            sim = [
-                {
-                    "id": c.record.id,
-                    "name": c.record.name,
-                    "corr": c.corr,
-                    "mse": c.mse,
-                    "scale": c.scale,
-                    "offset": c.offset,
-                }
-                for c in sim_matches
-            ]
+            sim = [candidate.to_dict() for candidate in sim_matches]
             diag = {
                 "variance_band": args.variance_band,
                 "growth_band": args.growth_band,
@@ -2835,13 +2977,11 @@ def _main(argv=None):
                 score = f" score={m.score:.2f}" if m.score is not None else ""
                 formula_txt = _fmt_formula(m.formula) if args.show_formula else ""
                 formula_disp = f" formula={formula_txt}" if formula_txt else ""
-                print(f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{name}{score}{snippet}{formula_disp}")
+                print(f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{_fmt_match_evidence(m.evidence)}{name}{score}{snippet}{formula_disp}")
             if sim_matches:
                 print("\nSimilarity candidates:")
                 for c in sim_matches:
-                    print(
-                        f"  {c.record.id} corr={c.corr:.3f} mse={c.mse:.3g} scale={c.scale:.3g} offset={c.offset:.3g} - {c.record.name}"
-                    )
+                    print(_fmt_similarity_line(c.to_dict()))
             if fallback_used and not matches:
                 print("\n(Fell back to subsequence search)")
         return 0
@@ -2942,7 +3082,7 @@ def _main(argv=None):
             score = f" score={m.score:.2f}" if m.score is not None else ""
             formula_txt = _fmt_formula(m.formula) if args.show_formula else ""
             formula_disp = f" formula={formula_txt}" if formula_txt else ""
-            return f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{name}{tdesc}{score}{snippet}{formula_disp}"
+            return f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{_fmt_match_evidence(m.evidence)}{name}{tdesc}{score}{snippet}{formula_disp}"
 
         def _on_transform_match(m) -> None:
             nonlocal printed_transform_count
@@ -2988,6 +3128,7 @@ def _main(argv=None):
                     "offset": m.offset,
                     "length": m.length,
                     "transform": m.transform_desc,
+                    "evidence": m.evidence,
                     **({"formula": m.formula} if args.show_formula and m.formula else {}),
                     **({"explanation": m.explanation} if m.explanation else {}),
                     **({"latex": m.latex} if m.latex else {}),
@@ -3032,7 +3173,7 @@ def _main(argv=None):
                     tdesc += f" [{m.symbolic}]"
                 formula_txt = _fmt_formula(m.formula) if args.show_formula else ""
                 formula_disp = f" formula={formula_txt}" if formula_txt else ""
-                print(f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{name}{tdesc}{formula_disp}{snippet}")
+                print(f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{_fmt_match_evidence(m.evidence)}{name}{tdesc}{formula_disp}{snippet}")
             return 0
 
     if args.cmd == "combo":
@@ -3104,7 +3245,11 @@ def _main(argv=None):
         return 0 if ok else 2
 
     if args.cmd == "analyze":
-        return _run_analyze_command(args)
+        try:
+            return _run_analyze_command(args)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"analyze: {exc}", file=sys.stderr)
+            return 2
     return 1
 
 

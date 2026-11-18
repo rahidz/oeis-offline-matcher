@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import List, Optional, Union
+from typing import List, Literal, NotRequired, Optional, TypedDict, Union
 
 
 @dataclass
@@ -39,6 +39,21 @@ class SequenceQuery:
     allow_subsequence: bool = False
 
 
+class MatchEvidence(TypedDict):
+    query_terms: int
+    checked_terms: int
+    comparison_space: Literal["query", "transformed_query"]
+    compared_terms: int
+    matched_terms: int
+    agreement: Literal["exact", "approximate", "disagreement"]
+    query_start: int | None
+    first_disagreement: NotRequired[int]
+    fit_terms: NotRequired[int]
+    holdout_terms: NotRequired[int]
+    holdout_matched: NotRequired[int]
+    holdout_error: NotRequired[float]
+
+
 @dataclass(frozen=True)
 class Match:
     id: str
@@ -58,6 +73,7 @@ class Match:
     latex: Optional[str] = None
     symbolic: Optional[str] = None
     symbolic_latex: Optional[str] = None
+    evidence: MatchEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +90,7 @@ class CombinationMatch:
     component_terms: Optional[tuple[list[int], ...]] = None
     combined_terms: Optional[list[int]] = None
     candidate_provenance: Optional[tuple[tuple[str, ...], ...]] = None
+    evidence: MatchEvidence | None = None
 
 
 @dataclass
@@ -91,6 +108,11 @@ class AnalysisResult:
     ranked_explanations: list[tuple[str, Match | CombinationMatch]] | None = None
     diagnostics: Optional[dict] = None
     quasipolynomial: dict | None = None
+    formulas: list[dict] = field(default_factory=list)
+    affine_matches: list[dict] = field(default_factory=list)
+    bfile_extensions: list[dict] = field(default_factory=list)
+    bfile_windows: dict | None = None
+    next_term: dict | None = None
 
     def to_dict(self, *, show_formula: bool = True) -> dict:
         from .serialization import analysis_to_dict

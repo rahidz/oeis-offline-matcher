@@ -16,6 +16,31 @@ After the initial `oeis sync` + `oeis build-index`, analysis runs fully offline 
 ## Status
 The v1.0 feature pipeline and consolidation gates are implemented end-to-end. The release audit is green; see `TODO.md` and `docs/release_checklist.md`.
 
+## Find OEIS research leads
+
+```bash
+oeis opportunities
+oeis opportunities 'name:graph' --kind more-tail --scan-limit 1000
+oeis opportunities A395349 --kind missing-formula --json
+```
+
+The shortlist has four kinds:
+
+- **`missing-formula`**: the local formula field is known to be empty. A rational-ratio or recurrence model fitted on catalog data must also predict 8–64 consecutive b-file terms beyond the entire catalog prefix, at the entry's real offset.
+- **`missing-xref`**: an exact difference, partial sum, alternating sign, binomial, or inverse-binomial relationship over at least 16 terms starting at each entry's first stored term. Checks all shared stored terms and any contiguous extension available from aligned local b-files (up to 64 extra per entry). Both cross-reference fields must be available; pairs already mentioned in the available titles, comments, or formulas are skipped.
+- **`more-tail`**: a nontrivial model for a `more` entry predicts its unseen final catalog third. Proposed subsequent values are not checked against its b-file in this mode.
+- **`quasipolynomial`**: a period-2-or-higher fit passes an untouched catalog tail with at least two terms per residue. The local formula text either is empty or has no recognized markers of an explicit residue form. A recorded expression may already be equivalent.
+
+By default the command checks a batch of up to 2,000 eligible source entries
+per kind, starting at the highest A-numbers, and returns up to three leads per
+kind. Pass the reported `--before` cursor with the same filter and kind to scan
+older entries. Transform partners can come from anywhere in the catalog.
+`--oeisdata` points to a local mirror containing `seq/` and `files/`;
+the default also checks locally fetched b-files. The Python API
+is `oeis_matcher.api.research_opportunities(...)`. JSON includes fitted
+parameters, index ranges, holdout counts, and predicted terms. The leads are
+finite evidence for investigation, not proofs or claims of novelty.
+
 ## Explore by discovery potential or notability
 
 ```bash
@@ -78,6 +103,10 @@ null sequences. Use `analyze` for deeper transform/decomposition investigations.
 
 ## Quick Start
 
+Use `oeis affine-index` once to enable exact rational scale-and-offset retrieval
+in `analyze`, or query it directly with `oeis affine '<terms>'`. See
+[Exact affine lookup](docs/affine.md) for an example and coverage limits.
+
 ```bash
 # One-liner bootstrap helper (creates .venv, installs editable package, opens a venv shell)
 scripts/oeis-start
@@ -92,6 +121,15 @@ scripts/oeis-start -- oeis ui --no-browser
 ```
 
 `oeis ui` serves only on loopback and opens `http://127.0.0.1:8766` in your browser. It provides guided access to sequence and fielded matching, transforms, combinations, full analysis, data health and maintenance, b-file tools, and self-check. Long-running work shows its running time and can be cancelled from the page.
+
+Choose **Save investigation** after an Analyze run to keep its full input, options,
+results, and catalog and b-file manifest markers. In **Investigations**, add notes,
+rule out explanations, or enter more terms to check the saved predictions before
+running Analyze again. Missing predictions are inconclusive. Follow-up runs keep
+their parent run, so you can revisit either result or branch from an older one.
+Investigations live in `data/investigations.sqlite3`, separate from browser history
+and the replaceable indexes. The markers identify the data used; they are not copies
+of the indexes.
 
 ```bash
 # Try today's date in several date-shaped sequence forms with exact/prefix/subsequence matching
@@ -170,6 +208,47 @@ oeis combo "5,17,103,1011,10042" --max
 # Hard cap the entire combo pipeline runtime (seconds)
 oeis combo "5,17,103,1011,10042" --max --time-cap 600
 ```
+
+### Reading match evidence
+
+`checked=7/24 exact` means seven supplied values were checked and agreed. The
+unchecked tail is not a prediction. In JSON, `evidence.query_terms` excludes
+wildcards; `query_start` and `first_disagreement` are zero-based query
+positions. Transform matches explicitly count comparisons in the transformed
+query, which may be shorter or longer than the input.
+
+Similarity reports correlation and least-squares error over the common prefix.
+With at least five overlapping terms, a separate fit reserves the last quarter
+(at least two terms) to test prediction. The ranking weighs coverage and
+relative error on the fit and the reserved terms, rather than treating a short
+perfect correlation as decisive. Reserved checks test the candidate's
+coefficients; they are not independent of the search's final candidate ranking.
+
+### Which hypothesis survives another term?
+
+```bash
+oeis analyze "1,1,2,3,5,8" --fast --index-origin 1 --prediction-horizon 4
+oeis analyze "1,1,2,3,5,8" --fast --index-origin 1 --term-costs 7:50,8:2 --max-term-cost 5
+```
+
+Six Fibonacci-looking terms don't uniquely identify Fibonacci. On the local snapshot,
+surviving explanations predict **11, 12, 13, or 15** at index 7. The first
+command groups the explanations by prediction. The second excludes costly
+indices, then prefers the index that separates the most pairs. Missing future
+terms are unknowns, not disagreements. Index zero is the default origin.
+
+`analyze` also fits rational consecutive-term ratios and polynomial-coefficient
+recurrences without requiring an OEIS hit. For instance, the Catalan prefix
+`1,1,2,5,14,42,132,429,1430,4862,16796,58786,208012,742900,2674440` yields
+`(n+2)a(n+1) = (4n+2)a(n)`: ten training terms, five held-out predictions.
+In JSON, `formulas` contains the seeds, fitted range, validation and predicted
+values. Eventual quasipolynomials give the first index their formula covers.
+
+Promising catalog explanations can be checked automatically against local
+b-files. For a deliberately deeper scan, `analyze --bfile-windows` searches
+for the whole query beyond catalog prefixes; `oeis bwindow --help` describes
+the dedicated lookup. [Exact affine lookup](docs/affine.md) handles rational
+scales, offsets and shifted starts without enumerating coefficients.
 
 ### Quasipolynomial formulas
 

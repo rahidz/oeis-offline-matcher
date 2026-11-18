@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
+from .affine import affine_index_enabled, build_affine_index
 from .oeis_data import (
     DEFAULT_MAX_TERMS,
     attach_formulas,
@@ -76,6 +77,7 @@ def build_index(
     db_path.parent.mkdir(parents=True, exist_ok=True)
     titles = load_names(names_path) if names_path and names_path.exists() else {}
     temp_path = db_path.with_name(f".{db_path.name}.build-{os.getpid()}-{uuid.uuid4().hex}.tmp")
+    affine_stats = None
     try:
         init_db(temp_path, create_indexes=False)
         with search_metadata_writer(temp_path) as (consume, _):
@@ -97,6 +99,8 @@ def build_index(
         records = attach_formulas(records, formulas)
         inserted = write_records(records, temp_path)
         ensure_db_indexes(temp_path)
+        if affine_index_enabled(db_path):
+            affine_stats = build_affine_index(temp_path)
         with closing(sqlite3.connect(temp_path)) as conn:
             checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if checkpoint and checkpoint[0]:
@@ -106,4 +110,7 @@ def build_index(
         for suffix in ("", "-wal", "-shm", "-journal"):
             Path(f"{temp_path}{suffix}").unlink(missing_ok=True)
 
-    return {"inserted": inserted, "db": str(db_path)}
+    result = {"inserted": inserted, "db": str(db_path)}
+    if affine_stats is not None:
+        result["affine_signatures"] = affine_stats["signatures"]
+    return result

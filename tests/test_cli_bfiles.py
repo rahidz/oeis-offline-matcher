@@ -69,3 +69,31 @@ def test_cli_bfetch_rejects_invalid_ids(tmp_path: Path, capsys):
     rc = main(["bfetch", "not_an_oeis_id", "--dest", str(tmp_path / "x")])
     assert rc == 2
     assert "No valid OEIS ids found." in capsys.readouterr().out
+
+
+def test_cli_bwindow_keeps_every_matching_alignment(tmp_path: Path, capsys):
+    from oeis_matcher.bfiles import build_bfile_index, search_bfile_index
+
+    files = tmp_path / "files"
+    root = files / "A000"
+    root.mkdir(parents=True)
+    (root / "b000001.txt").write_text(
+        "-5 1234567\n-4 42\n# here\n-3 1234567\n-2 -000\n"
+        "# ignore this too\n-1 +001234567\n0 0\n1 1234567\n4 0\n5 1234567\n",
+        encoding="utf-8",
+    )
+    (root / "b000002.txt").write_text("0 1234567\n2 0\n3 1234567\n", encoding="utf-8")
+    (root / "b000001_1.txt").write_text("1 1234567\n2 0\n3 1234567\n", encoding="utf-8")
+    manifest = tmp_path / "bfiles.db"
+    build_bfile_index(files, manifest)
+    assert search_bfile_index(manifest, "1234567", oeis_db=None)["matches"][1]["n"] == -5
+
+    rc = main(["bwindow", "1234567,0,1234567", "--db", str(manifest),
+               "--oeis-db", str(tmp_path / "missing.db"), "--json"])
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["anchor"] == {"value": 1234567, "query_index": 0}
+    assert result["total"] == 2
+    assert [(m["id"], m["n"], m["end_n"], m["line"]) for m in result["matches"]] == [
+        ("A000001", -1, 1, 7), ("A000001", -3, -1, 4),
+    ]

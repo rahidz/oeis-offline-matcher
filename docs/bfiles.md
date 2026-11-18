@@ -1,4 +1,4 @@
-# B-file corpus and exact-value search
+# B-file corpus, candidate validation, and search
 
 The raw b-file corpus is intentionally retained. It extends far beyond the short prefixes in `stripped.gz` and is valuable for asking “which OEIS sequences contain this integer anywhere in their published b-file?”
 
@@ -47,3 +47,24 @@ On this machine the full manifest build took about 8 seconds and an unchanged pa
 Each result represents the best (smallest absolute) index for one canonical b-file. Ranking prefers OEIS `core`, then `nice`/`easy`, then small `|n|`; the JSON includes the title, keywords, source-relative path, and line number. This put Fibonacci A000045 second for `514229` rather than burying it among hundreds of incidental occurrences.
 
 `--threads 0` (the default) lets ripgrep choose its worker count. Use `--threads N` for a reproducible cap. A timed-out scan writes no partial cache.
+
+## Candidate validation and whole windows
+
+`oeis analyze` uses available local b-files to extend leading catalog matches and
+combinations. It fits nothing to the added terms: the original alignment,
+coefficients and operators stay fixed. Results report how many supplied terms
+were checked, the first disagreement if present, and any available continuation.
+A match stops at a missing index; no files are downloaded during analysis.
+
+To look beyond the catalog entirely, opt in to a corpus scan:
+
+```bash
+oeis bwindow "196418,317811,514229,832040" --max-time 120
+oeis analyze "196418,317811,514229,832040" --bfile-windows
+```
+
+The scan shortlists files using a distinctive query value, then checks consecutive
+b-file indices throughout each shortlisted file. Repeated and overlapping
+matches are counted separately. The result limit caps what is shown, not what
+is checked. A cold scan may read the full corpus; a timeout does not report a
+partial count.

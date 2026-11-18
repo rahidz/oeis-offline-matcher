@@ -4,12 +4,18 @@
 
 ### Added
 
+- Evidence-aware matching, indexed rational affine lookup, b-file validation and window search, independent formula discovery, and cost-aware next-term recommendations.
+- Research opportunity searches, saved investigations, and a blind prefix-to-tail benchmark.
+
 - Quasipolynomial formula discovery through degree four in catalog discovery rankings, `analyze`, and the database-free `oeis quasipolynomial` command.
 
 - Optional loopback-only browser UI for every CLI workflow, with guided search controls, local job history, health reporting, result cards, and cancellable process-isolated runs.
 - Repeatable `--exclude-id` / `--exclude-ids` filtering across `match`, `tsearch`, `combo`, and `analyze`, plus matching Python API parameters.
 
 ### Changed
+
+- Exhaustive analysis reserves time for expanded pairs and can resume interrupted searches within supported stages.
+- Fixed SymPy closed-form discovery's substitution symbol and one-based indexing.
 
 - The local browser UI now defaults to port `8766` to avoid a local service collision.
 

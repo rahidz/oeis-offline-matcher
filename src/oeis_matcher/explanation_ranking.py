@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Mapping, Sequence
 
+from .evidence import evidence_score
 from .models import CombinationMatch, Match
 
 FAMILY_ORDER = (
@@ -45,10 +46,6 @@ class _Entry:
     stable: str
     dedupe_key: tuple
     payload: Match | CombinationMatch
-
-
-def _score(v: float | None) -> float:
-    return float(v) if v is not None else 0.0
 
 
 def _norm_text(txt: str | None) -> str:
@@ -118,7 +115,7 @@ def _to_entries(
         out["transform"] = [
             _Entry(
                 family="transform",
-                score=_score(m.score),
+                score=evidence_score(m.score, m.evidence),
                 length=int(m.length),
                 stable=f"{m.id}:{m.match_type}:{_norm_text(m.transform_desc or m.explanation)}",
                 dedupe_key=_transform_key(m),
@@ -133,7 +130,7 @@ def _to_entries(
         out[fam] = [
             _Entry(
                 family=fam,
-                score=_score(m.score),
+                score=evidence_score(m.score, m.evidence),
                 length=int(m.length),
                 stable=f"{','.join(m.ids)}:{_norm_text(m.expression)}",
                 dedupe_key=_combo_key(fam, m),

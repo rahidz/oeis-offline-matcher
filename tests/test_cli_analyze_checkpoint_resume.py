@@ -101,3 +101,39 @@ def test_analyze_lean_profile_conflict_rejected(tmp_path: Path):
     )
     assert proc.returncode == 2
     assert "Choose only one profile" in proc.stderr
+
+
+def test_analyze_continues_incomplete_pair_stage_when_time_cap_changes(tmp_path, monkeypatch, capsys):
+    from itertools import count
+
+    from oeis_matcher import cli
+
+    db = _mini_db(tmp_path)
+    checkpoint = tmp_path / "resume.json"
+    analyze = cli.run_analysis
+
+    def run_analysis(*args, **kwargs):
+        ticks = count()
+        return analyze(*args, **kwargs, time_fn=lambda: next(ticks) / 1_000)
+
+    monkeypatch.setattr(cli, "run_analysis", run_analysis)
+    args = [
+        "analyze", "2,4,6,9,14,18", "--db", str(db), "--json", "--fast",
+        "--combos", "5", "--combo-max-shift", "1", "--combo-coeffs=1,2",
+        "--tlimit", "0", "--no-subsequence-fallback",
+    ]
+
+    def invoke(extra):
+        assert cli.main(args + extra) == 0
+        return json.loads(capsys.readouterr().out)
+
+    invoke(["--checkpoint", str(checkpoint), "--time-cap", "2", "--combo-max-time", ".015"])
+    first = json.loads(checkpoint.read_text())["stages"]["combo"]
+    assert first["complete"] is False and first["position"] and first["checks"] > 0
+
+    resumed = invoke(["--checkpoint", str(checkpoint), "--resume", "--time-cap", "3"])
+    uninterrupted = invoke(["--time-cap", "3"])
+    assert json.loads(checkpoint.read_text())["stages"]["combo"]["complete"] is True
+    assert resumed["diagnostics"]["checkpoint"]["resumed"]
+    assert resumed["combinations"] == uninterrupted["combinations"]
+    assert any(match["ids"] == ["A000040", "A000045"] for match in resumed["combinations"])

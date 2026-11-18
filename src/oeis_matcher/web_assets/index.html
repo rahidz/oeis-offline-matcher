@@ -22,9 +22,12 @@
         <p class="nav-label">Explore</p>
         <button class="nav-link" type="button" data-view="search"><span class="nav-icon" aria-hidden="true">⌕</span><span>Search</span></button>
         <button class="nav-link active" type="button" data-view="analyze"><span class="nav-icon" aria-hidden="true">∞</span><span>Analyze</span><kbd>/</kbd></button>
+        <button class="nav-link" type="button" data-view="investigations"><span class="nav-icon" aria-hidden="true">▤</span><span>Investigations</span></button>
         <button class="nav-link" type="button" data-view="match"><span class="nav-icon" aria-hidden="true">=</span><span>Match</span></button>
+        <button class="nav-link" type="button" data-view="affine"><span class="nav-icon" aria-hidden="true">±</span><span>Affine</span></button>
         <button class="nav-link" type="button" data-view="transform"><span class="nav-icon" aria-hidden="true">Δ</span><span>Transform</span></button>
         <button class="nav-link" type="button" data-view="combo"><span class="nav-icon" aria-hidden="true">+</span><span>Combine</span></button>
+        <button class="nav-link" type="button" data-view="opportunities"><span class="nav-icon" aria-hidden="true">◇</span><span>Research leads</span></button>
         <p class="nav-label">Local tools</p>
         <button class="nav-link" type="button" data-view="database"><span class="nav-icon" aria-hidden="true">◫</span><span>Data &amp; index</span></button>
         <button class="nav-link" type="button" data-view="bfiles"><span class="nav-icon" aria-hidden="true">b</span><span>B-files</span></button>
@@ -74,7 +77,7 @@
         </section>
         <section class="view active" id="view-analyze" data-title="Analyze">
           <div class="hero">
-            <div><p class="eyebrow">Full sequence workbench</p><h1>What does your sequence know?</h1><p>Run the whole local pipeline: direct hits, transform explanations, similarity, and structured decompositions, ranked together.</p></div>
+            <div><p class="eyebrow">Full sequence workbench</p><h1>What does your sequence know?</h1><p>Compare catalog matches, decompositions, and formulas, then see which unknown term would best distinguish them.</p></div>
             <div class="offline-note"><span aria-hidden="true">◉</span><div><strong>Offline by default</strong><small>Your query stays on this machine</small></div></div>
           </div>
 
@@ -100,9 +103,17 @@
                   <label data-help="Path to a different local SQLite OEIS index for this run. Leave blank to use the configured database."><span>Custom database</span><input data-flag="--db" placeholder="Config default"></label>
                   <label data-help="Comma-separated OEIS A-numbers to omit from every direct, transform, similarity, and decomposition result."><span>Exclude IDs</span><input data-flag="--exclude-ids" placeholder="A000045,A000204"></label>
                   <label class="check" data-help="Allow direct and transformed matches to begin after the first stored term instead of requiring a prefix."><input name="subsequence" data-flag="--subsequence" type="checkbox"><span><b>Allow subsequences</b><small>Not just prefix hits</small></span></label>
-                  <label class="check" data-help="Include locally stored OEIS formula text in results when it is available."><input name="show_formula" data-flag="--show-formula" type="checkbox" checked><span><b>Include formulas</b><small>When stored locally</small></span></label>
+                  <label class="check" data-help="Include locally stored OEIS formula text. Discovered formulas are reported separately."><input name="show_formula" data-flag="--show-formula" type="checkbox" checked><span><b>Include catalog formulas</b></span></label>
                   <label class="check" data-help="Measure each pipeline stage and include elapsed times in the diagnostics."><input name="timings" data-flag="--timings" type="checkbox" checked><span><b>Stage timings</b><small>Show diagnostics</small></span></label>
                   <label class="check" data-help="Do not automatically retry a prefix-only query as a subsequence search when no prefix match is found."><input name="no_fallback" data-flag="--no-subsequence-fallback" type="checkbox"><span><b>No fallback</b><small>Never retry as subsequence</small></span></label>
+                </div></fieldset>
+                <fieldset><legend>B-files &amp; prediction</legend><div class="control-grid">
+                  <label class="check" data-help="Also look for the whole query in local b-files, including outside the stored OEIS prefix."><input data-flag="--bfile-windows" type="checkbox"><span><b>Search b-file windows</b></span></label>
+                  <label data-help="Override the b-file manifest. By default Analyze looks for bfiles.db beside the catalog."><span>B-file manifest</span><input data-flag="--bfile-db" placeholder="bfiles.db"></label>
+                  <label data-help="How many future positions to consider. Set 0 to disable next-term recommendations."><span>Prediction horizon</span><input data-flag="--prediction-horizon" type="number" min="0" max="64" placeholder="5"></label>
+                  <label data-help="Index of the first input term for discovered formulas and predictions."><span>Index origin</span><input data-flag="--index-origin" type="number" placeholder="0"></label>
+                  <label data-help="Set costs at specific indices as comma-separated INDEX:COST pairs. Unspecified indices cost 1."><span>Term costs</span><input data-flag="--term-costs" placeholder="12:1,13:8,14:2"></label>
+                  <label data-help="Recommend only terms with a computation cost at or below this limit."><span>Maximum term cost</span><input data-flag="--max-term-cost" type="number" step="any" min="0" placeholder="No limit"></label>
                 </div></fieldset>
                 <fieldset><legend>Transforms</legend><div class="control-grid">
                   <label data-help="Maximum number of operations in a transform chain. Higher values broaden the search rapidly; leave blank to use the selected profile."><span>Maximum depth</span><input name="max_depth" data-flag="--max-depth" type="number" min="1" max="4" placeholder="Preset"></label>
@@ -128,19 +139,19 @@
                   <label data-help="Maximum residue-class or interleaving decompositions of the form a(mn+r). Set 0 to disable this stage."><span>Mod-class results</span><input name="modclass" data-flag="--modclass" type="number" min="0" placeholder="Preset"></label>
                   <label class="check" data-help="Solve pair coefficients as exact rational numbers instead of restricting them to the integer list above."><input name="rational" data-flag="--combo-rational" type="checkbox"><span><b>Rational pair coefficients</b><small>Solve beyond integers</small></span></label>
                   <label class="check" data-help="Solve three-sequence coefficients as exact rational numbers instead of restricting them to integers."><input data-flag="--triple-rational" type="checkbox"><span><b>Rational triple coefficients</b></span></label>
-                  <label class="check" data-help="If regular pair or triple search finds nothing, try a broader DB-wide fallback. Max already enables this."><input name="expanded" data-flag="--combo-expanded" type="checkbox"><span><b>DB-wide fallback</b><small>Broaden pair/triple search</small></span></label>
+                  <label class="check" data-help="Enable broader DB-wide pair/triple search if the candidate pool finds nothing. Max also reserves time for broader pair search when pool matches exist."><input name="expanded" data-flag="--combo-expanded" type="checkbox"><span><b>DB-wide search</b><small>Broaden pair/triple search</small></span></label>
                 </div></fieldset>
                 <fieldset><legend>Discovery, ranking &amp; resume</legend><div class="control-grid">
                   <label data-help="Wall-time cap for building the shared decomposition candidate pool. Lower values can leave a smaller pool; blank uses the selected profile."><span>Candidate-build seconds</span><input data-flag="--combo-candidate-max-time" type="number" min="0" step=".1" placeholder="Preset"></label>
                   <label data-help="Wall-time cap for the DB-wide expanded fallback. Set 0 for no separate fallback cap; the overall pipeline cap still applies."><span>Expanded seconds (0 = unlimited)</span><input data-flag="--combo-expanded-max-time" type="number" min="0" step=".1" placeholder="Preset"></label>
                   <label data-help="Maximum anchor sequences tried during expanded triple fallback. Larger values are broader and slower; this does not affect pair search."><span>Expanded anchors</span><input data-flag="--combo-expanded-anchors" type="number" min="1" placeholder="Preset"></label>
                   <label data-help="Maximum extra OEIS sequence IDs that symbolic discovery may inject into the decomposition candidate pool."><span>Discovery results</span><input data-flag="--combo-discovery-limit" type="number" min="1" placeholder="Preset"></label>
-                  <label data-help="JSON file where completed stage results are saved so a compatible later run can reuse them."><span>Checkpoint path</span><input data-flag="--checkpoint" placeholder="run-checkpoint.json"></label>
+                  <label data-help="JSON file that stores completed stages and resumable search progress."><span>Checkpoint path</span><input data-flag="--checkpoint" placeholder="run-checkpoint.json"></label>
                   <label data-help="Maximum explanations kept in the final cross-family ranked list. Set 0 or leave blank to choose the limit automatically."><span>Ranked result limit</span><input data-flag="--rerank-limit" type="number" min="0" placeholder="Automatic"></label>
                   <label data-help="Per-family targets for the first ranking pass, such as transform=2,pointwise=1. Remaining slots are filled globally by score."><span>Family quotas</span><input data-flag="--rerank-quotas" placeholder="transform=2,pointwise=1"></label>
                   <label class="check" data-help="Ask the configured symbolic or numeric backend to propose extra decomposition candidates. Max already enables this."><input data-flag="--combo-discovery" type="checkbox"><span><b>Symbolic discovery</b></span></label>
                   <label class="check" data-help="Explicitly enable diversity-aware ranking across explanation families. Deep and Max already enable it automatically."><input data-flag="--rerank" type="checkbox"><span><b>Force explanation reranking</b></span></label>
-                  <label class="check" data-help="Reuse compatible completed stages from the checkpoint file before continuing. A checkpoint path is required."><input data-flag="--resume" type="checkbox"><span><b>Resume checkpoint</b></span></label>
+                  <label class="check" data-help="Resume compatible search progress from a checkpoint."><input data-flag="--resume" type="checkbox"><span><b>Resume checkpoint</b></span></label>
                 </div></fieldset>
               </div>
             </details>
@@ -157,6 +168,19 @@
             </div></fieldset></div></details>
           </form>
           <aside class="syntax-help"><strong>Field filters</strong><code>id:A000045</code><code>name:fibonacci</code><code>formula:"2*n"</code><code>keyword:more</code><code>sign:nonneg</code><code>monotonic:nondecreasing</code><code>has-formula:true</code><code>contains:1,2</code><code>excludes:0</code><code>term@0:1</code></aside>
+        </section>
+
+        <section class="view" id="view-affine" data-title="Affine">
+          <div class="hero compact-hero"><div><h1>Find an exact scale and offset.</h1><p>Recover rational coefficients in <var>a(n) = m·b(n+s) + c</var> without bounding <var>m</var> or <var>c</var>. First build the affine index under <a href="#database" data-view-link="database">Data &amp; index</a>.</p></div></div>
+          <form class="search-form" data-command="affine">
+            <div class="sequence-field">
+              <div class="field-head"><label for="affine-sequence">At least five integer terms</label><button class="clear-button" type="button" data-target="affine-sequence">Clear</button></div>
+              <textarea id="affine-sequence" data-positional required spellcheck="false" placeholder="48, 48, 85, 122, 196, 307, 492, 788"></textarea>
+              <div class="sequence-foot"><span class="term-count"></span><div class="samples"><button type="button" data-sample="48,48,85,122,196,307,492,788">37 × Fibonacci + 11</button></div></div>
+            </div>
+            <div class="run-row"><label class="compact-field"><span>Result limit</span><input data-flag="--limit" type="number" min="1" placeholder="Default"></label><button class="run-button" type="submit"><span>Find affine matches</span><kbd>Ctrl ↵</kbd><i class="spinner" aria-hidden="true"></i></button></div>
+            <details class="advanced"><summary>Database &amp; exclusions</summary><div class="control-grid"><label><span>Custom database</span><input data-flag="--db" placeholder="Config default"></label><label><span>Exclude IDs</span><input data-flag="--exclude-ids" placeholder="A000045,A000204"></label></div></details>
+          </form>
         </section>
 
         <section class="view" id="view-transform" data-title="Transform">
@@ -182,6 +206,28 @@
           </form>
         </section>
 
+        <section class="view" id="view-opportunities" data-title="Research leads">
+          <div class="hero compact-hero"><div><h1>Find entries worth investigating.</h1><p>Look for formulas that predict held-out terms and exact relationships missing from the local snapshot.</p></div></div>
+          <form class="search-form" data-command="opportunities">
+            <div class="sequence-field">
+              <div class="field-head"><label for="opportunity-query">Topic, ID, or search filters</label></div>
+              <textarea id="opportunity-query" data-positional spellcheck="false" placeholder="* (all entries)"></textarea>
+              <div class="sequence-foot"><span>Leave blank to scan all topics</span><div class="samples"><button type="button" data-sample="polyomino">Polyominoes</button><button type="button" data-sample="keyword:more">More terms wanted</button></div></div>
+            </div>
+            <div class="run-row">
+              <label class="compact-field"><span>Lead type</span><select data-flag="--kind"><option value="all">All kinds</option><option value="missing-formula">Missing formula</option><option value="missing-xref">Missing cross-reference</option><option value="more-tail">More terms wanted</option><option value="quasipolynomial">Quasipolynomial</option></select></label>
+              <label class="compact-field"><span>Results per kind</span><input data-flag="--limit" type="number" min="1" placeholder="3"></label>
+              <button class="run-button" type="submit"><span>Find research leads</span><kbd>Ctrl ↵</kbd><i class="spinner" aria-hidden="true"></i></button>
+            </div>
+            <details class="advanced"><summary>Scan bounds &amp; sources</summary><div class="control-grid">
+              <label><span>Maximum entries per kind</span><input data-flag="--scan-limit" type="number" min="1" placeholder="2000"></label>
+              <label><span>Scan before ID</span><input data-flag="--before" placeholder="A123456"></label>
+              <label><span>Custom database</span><input data-flag="--db" placeholder="Config default"></label>
+              <label><span>oeisdata checkout</span><input data-flag="--oeisdata" placeholder="data/raw/oeisdata"></label>
+            </div></details>
+          </form>
+        </section>
+
         <section class="view utility-view" id="view-database" data-title="Data &amp; index">
           <div class="utility-title"><div><p class="eyebrow">Local infrastructure</p><h1>Data &amp; index</h1><p>Check freshness, download OEIS exports, build the SQLite index, and add newer performance indexes.</p></div><button class="secondary-button" id="refresh-status" type="button">↻ Refresh status</button></div>
           <div id="status-dashboard" class="status-dashboard" aria-live="polite"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
@@ -191,13 +237,23 @@
             <form class="utility-card" data-command="sync"><span class="step">01</span><h2>Sync exports</h2><p>Download stripped terms and names. Cached files are kept unless you force a refresh.</p><label class="check"><input data-flag="--force" type="checkbox"><span><b>Force re-download</b></span></label><label class="check"><input data-flag="--clone-oeisdata" type="checkbox"><span><b>Clone oeisdata metadata</b></span></label><details><summary>Custom paths &amp; sources</summary><div class="stack-fields"><label><span>Stripped source URL</span><input data-flag="--stripped-url" placeholder="https://oeis.org/stripped.gz"></label><label><span>Names source URL</span><input data-flag="--names-url" placeholder="https://oeis.org/names.gz"></label><label><span>Keywords source URL</span><input data-flag="--keywords-url" placeholder="Optional"></label><label><span>Stripped destination</span><input data-flag="--stripped" placeholder="data/raw/stripped.gz"></label><label><span>Names destination</span><input data-flag="--names" placeholder="data/raw/names.gz"></label><label><span>Keywords destination</span><input data-flag="--keywords" placeholder="data/raw/keywords.txt"></label><label><span>oeisdata repository</span><input data-flag="--oeisdata-url" placeholder="https://github.com/oeis/oeisdata"></label><label><span>oeisdata path</span><input data-flag="--oeisdata" placeholder="data/raw/oeisdata"></label><label><span>Metadata path</span><input data-flag="--metadata" placeholder="Config default"></label></div></details><button class="secondary-button" type="submit">Sync data</button></form>
             <form class="utility-card" data-command="build-index"><span class="step">02</span><h2>Build SQLite index</h2><p>Create the search database from local raw exports. This replaces the chosen output database.</p><label><span>Maximum terms per sequence</span><input data-flag="--max-terms" type="number" min="5" placeholder="Config default"></label><details><summary>Input &amp; output paths</summary><div class="stack-fields"><label><span>Stripped export</span><input data-flag="--stripped" placeholder="data/raw/stripped.gz"></label><label><span>Names export</span><input data-flag="--names" placeholder="data/raw/names.gz"></label><label><span>Keywords</span><input data-flag="--keywords" placeholder="data/raw/keywords.txt"></label><label><span>Offsets</span><input data-flag="--offsets" placeholder="Optional"></label><label><span>Formulas</span><input data-flag="--formulas" placeholder="Optional"></label><label><span>oeisdata path</span><input data-flag="--oeisdata" placeholder="data/raw/oeisdata"></label><label><span>Database output</span><input data-flag="--db" placeholder="data/processed/oeis.db"></label><label><span>Metadata path</span><input data-flag="--metadata" placeholder="Config default"></label></div></details><button class="secondary-button" type="submit">Build index</button></form>
             <form class="utility-card" data-command="optimize-db"><span class="step">03</span><h2>Optimize database</h2><p>Safely create missing recommended indexes and shifted-prefix columns in place.</p><label class="check"><input data-flag="--analyze" type="checkbox"><span><b>Run SQLite ANALYZE</b></span></label><label class="check"><input data-flag="--add-prefix-shifts" type="checkbox"><span><b>Add shifted prefixes</b><small>Improves expanded pair search</small></span></label><label><span>Maximum prefix shift</span><input data-flag="--max-prefix-shift" type="number" min="1" value="5"></label><details><summary>Custom database</summary><label><span>SQLite path</span><input data-flag="--db" placeholder="data/processed/oeis.db"></label></details><button class="secondary-button" type="submit">Optimize index</button></form>
+            <form class="utility-card" data-command="affine-index"><h2>Build affine index</h2><p>Index short, shifted windows for exact rational scale-and-offset search.</p><label><span>Custom database</span><input data-flag="--db" placeholder="Config default"></label><button class="secondary-button" type="submit">Build affine index</button></form>
           </div>
         </section>
 
         <section class="view utility-view" id="view-bfiles" data-title="B-files">
-          <div class="hero compact-hero"><div><p class="eyebrow">Canonical extended terms</p><h1>Search beyond the snapshot.</h1><p>Fetch canonical b-files, build their resumable compact manifest, or find an exact integer anywhere in the local corpus.</p></div></div>
+          <div class="hero compact-hero"><div><p class="eyebrow">Canonical extended terms</p><h1>Search beyond the snapshot.</h1><p>Find an integer or a contiguous window anywhere in the local b-file corpus.</p></div></div>
           <div class="utility-grid bfile-grid">
+            <div class="utility-stack">
             <form class="utility-card featured" data-command="bsearch"><span class="card-mark" aria-hidden="true">〉</span><h2>Search an exact integer</h2><p>The first uncached search scans canonical raw files; later lookups reuse the compact cache.</p><label><span>Integer value</span><input data-positional inputmode="numeric" pattern="[+-]?[0-9]+" title="Enter one integer" placeholder="514229" required></label><div class="two-fields"><label><span>Result limit</span><input data-flag="--limit" type="number" min="1" value="20"></label><label><span>Maximum time</span><input data-flag="--max-time" type="number" min="1" placeholder="No limit"></label></div><label class="check"><input data-flag="--refresh-cache" type="checkbox"><span><b>Refresh cached lookup</b></span></label><details><summary>Paths &amp; performance</summary><div class="stack-fields"><label><span>B-file database</span><input data-flag="--db" placeholder="data/processed/bfiles.db"></label><label><span>Main OEIS database</span><input data-flag="--oeis-db" placeholder="data/processed/oeis.db"></label><label><span>Worker threads</span><input data-flag="--threads" type="number" min="0" placeholder="Automatic"></label></div></details><button class="run-button" type="submit"><span>Search b-files</span><i class="spinner"></i></button></form>
+            <form class="utility-card" data-command="bwindow">
+              <h2>Search a sequence window</h2>
+              <label><span>Contiguous terms</span><textarea class="mini-textarea" data-positional required spellcheck="false" placeholder="6765, 10946, 17711"></textarea></label>
+              <div class="two-fields"><label><span>Result limit</span><input data-flag="--limit" type="number" min="1" placeholder="20"></label><label><span>Maximum time (sec)</span><input data-flag="--max-time" type="number" min="1" step="any" placeholder="120"></label></div>
+              <details><summary>Paths &amp; performance</summary><div class="stack-fields"><label><span>B-file database</span><input data-flag="--db" placeholder="data/processed/bfiles.db"></label><label><span>Main OEIS database</span><input data-flag="--oeis-db" placeholder="data/processed/oeis.db"></label><label><span>Worker threads</span><input data-flag="--threads" type="number" min="0" placeholder="Automatic"></label></div></details>
+              <button class="secondary-button" type="submit">Find windows</button>
+            </form>
+            </div>
             <div class="utility-stack">
               <form class="utility-card" data-command="bfetch"><h2>Fetch b-files</h2><p>Download canonical files for specific sequence IDs.</p><label><span>OEIS IDs</span><input data-positional placeholder="A000045, A000217" required></label><label class="check"><input data-flag="--force" type="checkbox"><span><b>Replace existing files</b></span></label><details><summary>Destination &amp; source</summary><div class="stack-fields"><label><span>Folder</span><input data-flag="--dest" placeholder="data/raw/bfiles"></label><label><span>Base URL</span><input data-flag="--base-url" placeholder="https://oeis.org"></label></div></details><button class="secondary-button" type="submit">Fetch files</button></form>
               <form class="utility-card" data-command="bindex"><h2>Update b-file manifest</h2><p>Build or resume the compact searchable manifest.</p><label class="check"><input data-flag="--rebuild" type="checkbox"><span><b>Rebuild from scratch</b><small>Invalidates cached searches</small></span></label><details><summary>Source &amp; database paths</summary><div class="stack-fields"><label><span>Files root</span><input data-flag="--files-root" placeholder="data/raw/oeisdata/files"></label><label><span>Manifest database</span><input data-flag="--db" placeholder="data/processed/bfiles.db"></label></div></details><button class="secondary-button" type="submit">Update manifest</button></form>
@@ -215,13 +271,48 @@
           </form>
         </section>
 
+        <section class="view" id="view-investigations" data-title="Investigations">
+          <div class="hero compact-hero"><div><h1>Investigations</h1></div></div>
+          <label class="compact-field investigation-picker"><span>Saved investigation</span><select id="investigation-list"><option value="">Choose an investigation</option></select></label>
+          <p id="investigation-empty" class="warning-item">Run Analyze, then choose “Save investigation” in the results.</p>
+          <div id="investigation-detail" hidden>
+            <form id="investigation-notes" class="sequence-field">
+              <label class="compact-field"><span>Title</span><input id="investigation-title" required></label>
+              <label class="compact-field"><span>Notes</span><textarea id="investigation-note" rows="3"></textarea></label>
+              <button class="quiet-button" type="submit">Save notes</button>
+            </form>
+            <section class="sequence-field investigation-run" aria-label="Saved run">
+              <div class="investigation-row">
+                <label class="compact-field"><span>Saved run</span><select id="investigation-run"></select></label>
+                <button class="quiet-button" id="investigation-results" type="button">View run results</button>
+              </div>
+              <div id="investigation-terms"></div>
+              <details><summary>Options &amp; snapshot</summary><pre id="investigation-context"></pre></details>
+              <details id="investigation-comparison" open hidden><summary>What survived this run?</summary><div id="investigation-previous"></div></details>
+              <form id="investigation-extend">
+                <label class="compact-field"><span>Append terms</span><input id="investigation-new-terms" required spellcheck="false" placeholder="Comma- or space-separated integers"></label>
+                <button class="run-button" type="submit"><span>Append &amp; analyze</span><i class="spinner" aria-hidden="true"></i></button>
+              </form>
+              <div id="investigation-candidates"></div>
+            </section>
+            <section class="sequence-field" aria-labelledby="investigation-ruled-title">
+              <h2 id="investigation-ruled-title">Ruled-out explanations</h2>
+              <div id="investigation-ruled"></div>
+              <form id="investigation-exclude" class="investigation-row">
+                <input id="investigation-other" aria-label="Other explanation to rule out" placeholder="Another explanation or reason" required>
+                <button class="quiet-button" type="submit">Rule out</button>
+              </form>
+            </section>
+          </div>
+        </section>
+
         <section class="job-panel" id="job-panel" hidden aria-live="polite">
           <div class="job-head"><div><i class="pulse-dot" aria-hidden="true"></i><span><strong id="job-title">Working…</strong><small id="job-detail">Starting local process</small></span></div><button id="cancel-job" type="button">Cancel</button></div>
           <div class="progress"><i id="progress-fill"></i></div>
         </section>
 
         <section class="results" id="results" hidden>
-          <div class="results-head"><div><p class="eyebrow">Run output</p><h2 id="results-title">Results</h2></div><div><button class="quiet-button" id="copy-json" type="button">Copy output</button><button class="quiet-button" id="download-json" type="button">Download</button></div></div>
+          <div class="results-head"><div><p class="eyebrow">Run output</p><h2 id="results-title">Results</h2></div><div><button class="quiet-button" id="save-investigation" type="button" hidden>Save investigation</button><button class="quiet-button" id="copy-json" type="button">Copy output</button><button class="quiet-button" id="download-json" type="button">Download</button></div></div>
           <div class="result-tabs" role="tablist" aria-label="Output format"><button class="active" type="button" role="tab" data-tab="cards" aria-selected="true">Results <span id="result-count"></span></button><button type="button" role="tab" data-tab="diagnostics" aria-selected="false">Diagnostics</button><button type="button" role="tab" data-tab="raw" aria-selected="false">Raw output</button></div>
           <div class="tab-panel active" id="tab-cards" role="tabpanel"><div id="summary-strip" class="summary-strip"></div><div id="result-cards"></div></div>
           <div class="tab-panel" id="tab-diagnostics" role="tabpanel"><div id="diagnostic-cards" class="diagnostic-grid"></div></div>
@@ -237,11 +328,14 @@
     <div class="command-list">
       <button type="button" data-command-view="search"><strong>Search encyclopedia</strong><small>Topics, terms, discovery potential, and notability</small></button>
       <button type="button" data-command-view="analyze"><span>∞</span><div><strong>Analyze a sequence</strong><small>Run the full ranked pipeline</small></div></button>
+      <button type="button" data-command-view="investigations"><span>▤</span><div><strong>Investigations</strong><small>Saved analyses, notes, and follow-ups</small></div></button>
       <button type="button" data-command-view="match"><span>=</span><div><strong>Direct or fielded match</strong><small>Terms, names, formulas, and keywords</small></div></button>
+      <button type="button" data-command-view="affine"><span>±</span><div><strong>Exact affine search</strong><small>Recover a rational scale and offset</small></div></button>
       <button type="button" data-command-view="transform"><span>Δ</span><div><strong>Transform search</strong><small>Differences, shifts, functions, and chains</small></div></button>
       <button type="button" data-command-view="combo"><span>+</span><div><strong>Structured decomposition</strong><small>Pairs, triples, products, and convolutions</small></div></button>
-      <button type="button" data-command-view="database"><span>◫</span><div><strong>Data &amp; index</strong><small>Status, sync, build, and optimize</small></div></button>
-      <button type="button" data-command-view="bfiles"><span>b</span><div><strong>B-file tools</strong><small>Fetch, index, and exact integer search</small></div></button>
+      <button type="button" data-command-view="opportunities"><span>◇</span><div><strong>Research leads</strong><small>Missing formulas and cross-references</small></div></button>
+      <button type="button" data-command-view="database"><span>◫</span><div><strong>Data &amp; index</strong><small>Status, sync, build, and affine index</small></div></button>
+      <button type="button" data-command-view="bfiles"><span>b</span><div><strong>B-file tools</strong><small>Fetch, index, and window search</small></div></button>
       <button type="button" data-command-view="selfcheck"><span>✓</span><div><strong>Self-check</strong><small>Regressions and randomized trials</small></div></button>
     </div>
   </dialog>

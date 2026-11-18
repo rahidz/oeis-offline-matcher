@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Callable, Iterable, List, Optional
 import time
 from .config import load_config
+from .evidence import exact_evidence
 from .similarity import growth_rate
 
 from .models import Match, SequenceQuery, SequenceRecord
@@ -117,10 +118,12 @@ def candidate_sequences(
     *,
     use_prefix_index: bool = True,
     loosen_nonzero: bool = False,
+    affine_compatible: bool = False,
     variance_band: float | None = None,
     growth_band: float | None = None,
     order_by_length_distance_to: int | None = None,
     limit: int | None = None,
+    after_id: str | None = None,
 ) -> Iterable[SequenceRecord]:
     """
     Select an iterator over sequences using prefix index when possible,
@@ -131,13 +134,15 @@ def candidate_sequences(
         # Wildcards present: fall back to full scan to avoid over-filtering.
         return iter_sequences(db_path)
     if use_prefix_index and (not query.allow_subsequence) and len(terms) >= 4:
-        seqs = iter_sequences_by_prefix(db_path, terms)
+        seqs = iter_sequences_by_prefix(db_path, terms, after_id=after_id)
         if limit is not None:
             from itertools import islice
 
             return islice(seqs, int(limit))
         return seqs
 
+    if affine_compatible and variance_band is None and growth_band is None:
+        return iter_sequences_filtered(db_path, min_length=query.min_match_length, limit=limit, after_id=after_id)
     cfg = load_config()
     # Subsequence searches should not filter on absolute nonzero counts, since
     # the query length can be much shorter than the stored sequence; otherwise
@@ -146,12 +151,13 @@ def candidate_sequences(
     if query.allow_subsequence:
         loosen_nonzero = True
 
-    if variance_band is None:
+    if variance_band is None and not affine_compatible:
         variance_band = float(cfg["limits"].get("variance_band", 50.0))
-    if growth_band is None:
+    if growth_band is None and not affine_compatible:
         growth_band = float(cfg["limits"].get("growth_band", 4.0))
 
-    sp = _sign_pattern(terms)
+    # A shift or a negative scale can change signs, monotonicity and zeros.
+    sp = None if affine_compatible else _sign_pattern(terms)
     fd = _first_diff_sign(terms)
     # The global first-difference sign of a full sequence can differ from the
     # local behavior of a matching subsequence (e.g., early plateaus or sign
@@ -163,7 +169,7 @@ def candidate_sequences(
     # exploratory searches. In these contexts, filtering on the global first-diff
     # sign often causes false negatives (e.g., Lucas vs Fibonacci in a shifted
     # self-pair identity), so disable it when loosened.
-    if loosen_nonzero:
+    if loosen_nonzero or affine_compatible:
         fd = None
     nz = sum(1 for t in terms if t != 0)
     # variance bands (guard against zero/near-zero variance)
@@ -180,10 +186,10 @@ def candidate_sequences(
     var_min = var_max = None
     diff_var_min = diff_var_max = None
     growth_min = growth_max = None
-    if var_q and var_q > 0 and var_q <= 1000:
+    if variance_band and var_q and var_q > 0 and var_q <= 1000:
         var_min = var_q / variance_band
         var_max = var_q * variance_band
-    if diff_var_q and diff_var_q > 0 and diff_var_q <= 1000:
+    if variance_band and diff_var_q and diff_var_q > 0 and diff_var_q <= 1000:
         diff_var_min = diff_var_q / variance_band
         diff_var_max = diff_var_q * variance_band
     if growth_q and growth_q > 0 and growth_band:
@@ -206,7 +212,7 @@ def candidate_sequences(
         diff_var_min = None
         growth_min = None
     # nonzero band: allow +/- 50% to avoid over-filtering on short queries
-    if loosen_nonzero:
+    if loosen_nonzero or affine_compatible:
         nz_min = 0
         nz_max = None
     else:
@@ -228,6 +234,7 @@ def candidate_sequences(
         growth_max=growth_max,
         order_by_length_distance_to=order_by_length_distance_to,
         limit=limit,
+        after_id=after_id,
     )
 
 
@@ -247,6 +254,7 @@ def match_exact(
     qterms = query.terms
     if len(qterms) < query.min_match_length:
         return results
+    known_terms = sum(t is not None for t in qterms)
     deadline: float | None = deadline_s
     if deadline is None and max_time_s is not None:
         try:
@@ -275,6 +283,7 @@ def match_exact(
                     length=len(qterms),
                     snippet=seq.terms[:snippet_len] if snippet_len else None,
                     score=len(qterms),
+                    evidence=exact_evidence(known_terms, known_terms),
                 )
             )
         elif query.allow_subsequence:
@@ -293,6 +302,7 @@ def match_exact(
                         length=len(qterms),
                         snippet=seq.terms[:snippet_len] if snippet_len else None,
                         score=len(qterms) - 0.5,
+                        evidence=exact_evidence(known_terms, known_terms),
                 )
             )
         if limit and len(results) >= limit:
@@ -382,6 +392,7 @@ def _row_to_match(
         length=int(length),
         snippet=snippet,
         score=float(score),
+        evidence=exact_evidence(length, length),
     )
 
 

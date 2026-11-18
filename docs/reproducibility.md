@@ -25,7 +25,25 @@ Also record the exact command. Presets are concrete contracts in a given code re
 - Wall-time caps can stop at slightly different boundaries across machines. For exact cross-machine comparisons, use explicit check/candidate limits and a time cap generous enough not to fire.
 - SQLite/OS cache state changes timings, not intended result ordering when all configured stages finish.
 
-Checkpoint files include the query, database marker, and search-shaping arguments. `--resume` only reuses a checkpoint when that context is compatible.
+Use a checkpoint for long analyses:
+
+```bash
+oeis analyze "5,17,103,1011,10042" --max --time-cap 1800 --checkpoint run.json
+oeis analyze "5,17,103,1011,10042" --max --time-cap 3600 --checkpoint run.json --resume
+```
+
+Completed stages are reused. Similarity, transform and combination searches
+save their next positions, accumulated matches, and check counts; resuming
+keeps the original check limits and grants a fresh wall-time budget. A timeout
+saves at a work-item boundary. Exact lookup and unfinished candidate selection
+are retried, and expanded searches rebuild their in-memory prefix indexes when
+started in a new process. A checkpoint requires the same query, database, and
+search-shaping options; time caps and output format can change.
+
+For `--max`, up to a quarter of the work budget is reserved for expanded
+DB-wide pair search even when the regular candidate search already found a pair.
+The expanded stage still obeys its own cap, and its results are ranked together
+with the regular pair results.
 
 ## Benchmark protocol
 

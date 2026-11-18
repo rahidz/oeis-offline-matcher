@@ -5,6 +5,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 from .config import load_config
 from .search import search_catalog as search_catalog
+from .opportunities import research_opportunities as research_opportunities
 from .analysis import AnalysisEvent, AnalysisOptions, attach_candidate_provenance as _attach_candidate_provenance, run_analysis
 from .matcher import match_exact, match_exact_db
 from .models import AnalysisResult, Match, SequenceQuery
@@ -143,6 +144,8 @@ def search_transforms(
     allow_constant_outputs: bool = False,
     exclude_ids: Iterable[str] | str | None = None,
     on_match: Callable[[Match], None] | None = None,
+    _cursor=None,
+    _time_fn=None,
 ) -> List[Match]:
     cfg = load_config()
     db_path = Path(db_path or cfg["paths"]["db"])
@@ -225,6 +228,8 @@ def search_transforms(
         allow_constant_outputs=allow_constant_outputs,
         exclude_ids=parse_oeis_ids(exclude_ids),
         on_match=on_match,
+        cursor=_cursor,
+        time_fn=_time_fn,
     )
 
 
@@ -454,6 +459,12 @@ def analyze_sequence(
     rerank_quotas: dict[str, int] | None = None,
     exclude_exact_from_derived: bool | None = None,
     exclude_ids: Iterable[str] | str | None = None,
+    prediction_horizon: int = 5,
+    term_costs: dict[int, float] | None = None,
+    max_term_cost: float | None = None,
+    bfile_windows: bool = False,
+    bfile_db: str | Path | None = None,
+    index_origin: int = 0,
     on_event: Callable[[AnalysisEvent], None] | None = None,
 ) -> Dict[str, object] | AnalysisResult:
     """Run the shared exact/transform/similarity/combination analysis pipeline."""
@@ -468,7 +479,7 @@ def analyze_sequence(
     transform_options = dict(transform_args or {})
     normalized_exclude_ids = tuple(parse_oeis_ids(exclude_ids))
 
-    def run_transforms(max_time: float | None, callback: Callable[[Match], None] | None) -> list[Match]:
+    def run_transforms(max_time, callback, cursor, time_fn) -> list[Match]:
         return search_transforms(
             query.terms,
             db_path=db_path,
@@ -481,6 +492,8 @@ def analyze_sequence(
             max_time=max_time,
             exclude_ids=normalized_exclude_ids,
             on_match=callback,
+            _cursor=cursor,
+            _time_fn=time_fn,
             **transform_options,
         )
 
@@ -559,6 +572,12 @@ def analyze_sequence(
         rerank_default_quota=rerank_default_quota,
         rerank_quotas=dict(rerank_quotas or {}),
         total_max_time=total_max_time,
+        prediction_horizon=prediction_horizon,
+        term_costs=term_costs,
+        max_term_cost=max_term_cost,
+        bfile_windows=bfile_windows,
+        bfile_db=bfile_db,
+        index_origin=index_origin,
         collect_timings=collect_timings,
         exclude_exact_from_derived=exclude_exact_from_derived,
         exclude_ids=normalized_exclude_ids,

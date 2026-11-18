@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import heapq
 import json
-import math
 import re
 import shlex
 import sqlite3
@@ -11,6 +10,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+from .affine import affine_key
 from .interestingness import SCORING_VERSION, score_sequence
 
 RANKINGS = ("discovery", "notability", "balanced")
@@ -124,13 +124,7 @@ SELECT = "s.id,s.name,s.offset0,s.terms,s.keywords,s.formula,m.comments,m.refere
 def _affine_key(terms: list[int]) -> tuple[int, ...] | None:
     if len(terms) < 16 or any(abs(t).bit_length() > 4096 for t in terms[:16]):
         return None
-    differences = [t - terms[0] for t in terms[1:16]]
-    divisor = math.gcd(*differences)
-    if not divisor:
-        return (0,) * 15
-    if next(t for t in differences if t) < 0:
-        divisor = -divisor
-    return tuple(t // divisor for t in differences)
+    return affine_key(terms[:16]) or (0,) * 15
 
 
 def _affine_counts(conn: sqlite3.Connection) -> Counter:

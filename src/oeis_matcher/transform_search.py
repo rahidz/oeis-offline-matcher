@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from typing import Callable, Iterable, List, Sequence
 import math
 
+from .evidence import evidence_score, exact_evidence
 from .matcher import DBExactMatcher, match_exact, candidate_sequences
 from .models import Match, SequenceQuery, SequenceRecord
+from .search_cursor import SearchCursor
 from .storage import invariant_stats
-from .transforms import Transform, apply_chain, default_transforms, enumerate_chains, describe_chain
+from .transforms import Transform, apply_chain, default_transforms, describe_chain
 
 def _popularity_bonus(keywords: list[str] | None, weights: dict[str, float] | None) -> float:
     if not keywords or not weights:
@@ -180,6 +183,7 @@ def search_transform_matches(
     allow_constant_outputs: bool = False,
     exclude_ids: Iterable[str] | None = None,
     on_match: Callable[[Match], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> List[Match]:
     """
     Apply transform chains to the query and run exact matcher on each transformed query.
@@ -187,6 +191,7 @@ def search_transform_matches(
     """
     if any(t is None for t in query.terms):
         return []
+    cursor = cursor or SearchCursor()
     excluded_ids = {str(seq_id).upper() for seq_id in exclude_ids or ()}
     match_limit = limit + len(excluded_ids) if limit is not None and limit > 0 else limit
     transforms = list(transforms or default_transforms(allow_binomial=allow_binomial, allow_euler=allow_euler))
@@ -238,49 +243,35 @@ def search_transform_matches(
             return False
         return True
 
-    def _iter_chains_with_outputs() -> Iterable[tuple[list[Transform], list[int], str]]:
-        if max_depth <= 0:
-            return
-        q0 = list(query.terms)
-        if max_depth == 1:
-            for t1 in transforms:
-                out1 = t1.apply(q0)
-                yield [t1], out1, t1.name
-            return
-        if max_depth == 2:
-            # Cache the 1-step outputs once per transform.
-            level1: list[tuple[Transform, list[int]]] = []
-            for t1 in transforms:
-                out1 = t1.apply(q0)
-                level1.append((t1, out1))
-                yield [t1], out1, t1.name
-            for t1, out1 in level1:
-                for t2 in transforms:
-                    if not _allow_pair(t1, t2):
-                        continue
-                    out2 = t2.apply(out1) if out1 else []
-                    yield [t1, t2], out2, f"{t1.name} ∘ {t2.name}"
-            return
+    def _single_steps():
+        for first, t1 in cursor.seek(transforms, (0,)):
+            yield (0, first), [t1]
 
-        # Fallback: higher depths are expected to be rare / explicitly opt-in.
-        for chain in enumerate_chains(transforms, max_depth):
-            ok = True
-            for t1, t2 in zip(chain, chain[1:]):
-                if not _allow_pair(t1, t2):
-                    ok = False
-                    break
-            if not ok:
+    def _longer_chains():
+        for depth_index, depth in cursor.seek(range(1, max_depth + 1)):
+            if depth == 1:
                 continue
-            out, desc = apply_chain(query.terms, chain)
-            yield chain, out, desc
+            if depth == 2:
+                for first, t1 in cursor.seek(transforms, (depth_index,)):
+                    for second, t2 in cursor.seek(transforms, (depth_index, first)):
+                        yield (depth_index, first, second), [t1, t2]
+            else:
+                for index, chain in cursor.seek(product(transforms, repeat=depth), (depth_index,)):
+                    yield (depth_index, index), list(chain)
+
+    def _chains():
+        if max_depth >= 1 and cursor.resume[:1] in ((), (0,)):
+            yield from _single_steps()
+        yield from _longer_chains()
 
     if snippet_len is None:
         snippet_len = len(query.terms) if query.terms else None
 
     # Keep only the best match per (id, match_type) to avoid storing and scoring
     # huge intermediate result lists when running in full_scan mode.
-    best_by_key: dict[tuple[str, str], Match] = {}
-    seen_keys: set[tuple] = set()
+    best_by_key = {(match.id, match.match_type): match for match in cursor.matches}
+    cursor.get_matches = best_by_key.values
+    seen = cursor.seen
     q_terms_no_none = [v for v in query.terms if v is not None]
     q_distinct = len(set(q_terms_no_none))
     q_var = _variance(q_terms_no_none) if q_terms_no_none else None
@@ -288,7 +279,6 @@ def search_transform_matches(
     q_len = len(q_terms_no_none)
     q_nonzero = sum(1 for v in q_terms_no_none if v != 0)
     q_nonzero_ratio = (q_nonzero / q_len) if q_len else 0.0
-    seen_transformed: set[tuple] = set()
 
     if time_fn is None:
         import time
@@ -309,13 +299,31 @@ def search_transform_matches(
         db_conn = sqlite3.connect(str(Path(db_path)))
         db_matcher = DBExactMatcher(db_conn)
 
-    one_step_total = len(transforms) if max_depth >= 1 else 0
-    one_step_done = 0
+    level1 = {}
+    initial_terms = list(query.terms)
+
+    def transformed(t1, index):
+        if index not in level1:
+            level1[index] = t1.apply(initial_terms)
+        return level1[index]
+
+    def finish():
+        return _trim_transform_results(list(best_by_key.values()), limit)
+
 
     try:
-        for chain, transformed_terms, desc in _iter_chains_with_outputs():
-            if len(chain) == 1:
-                one_step_done += 1
+        for position, chain in _chains():
+            if cursor.step(position, deadline, time_fn):
+                return finish()
+            if any(not _allow_pair(t1, t2) for t1, t2 in zip(chain, chain[1:])):
+                continue
+            if len(chain) <= 2:
+                out = transformed(chain[0], position[1])
+                transformed_terms = chain[1].apply(out) if len(chain) == 2 and out else out
+                desc = " ∘ ".join(t.name for t in chain)
+            else:
+                transformed_terms, desc = apply_chain(query.terms, chain)
+            one_steps_done = len(chain) > 1 or position[1] == len(transforms) - 1
             if len(transformed_terms) < query.min_match_length:
                 continue
             allow_low_diversity = _allows_low_diversity(chain)
@@ -387,10 +395,10 @@ def search_transform_matches(
                     if t_is_arith and abs(t_arith_step or 0) == 1 and transformed_terms[0] == 1:
                         continue
 
-            key_terms = tuple(transformed_terms)
-            if key_terms in seen_transformed:
+            key_terms = ("terms", tuple(transformed_terms))
+            if key_terms in seen:
                 continue
-            seen_transformed.add(key_terms)
+            seen.add(key_terms)
 
             noisy_ops = {"popcount", "xor_index", "rle_len", "rle_dec"}
             noisy_prefixes = ("digitsum", "decimate", "mod(", "concat(", "log", "exp")
@@ -404,8 +412,6 @@ def search_transform_matches(
                 if t_is_arith and abs(t_arith_step or 0) <= 1 and q_distinct > 3:
                     continue
 
-            if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                return _trim_transform_results(list(best_by_key.values()), limit)
 
             t_query = SequenceQuery(
                 terms=transformed_terms,
@@ -438,13 +444,19 @@ def search_transform_matches(
                     time_fn=time_fn,
                 )
 
+            if deadline is not None and time_fn() >= deadline:
+                # The exact lookup may have stopped mid-chain. Repeat only this
+                # chain, not previously completed lookups.
+                seen.remove(key_terms)
+                cursor.paused = True
+                return finish()
             for m in matches:
                 if m.id in excluded_ids:
                     continue
-                key = (m.id, desc, m.match_type, m.offset, m.length)
-                if key in seen_keys:
+                key = ("match", m.id, desc, m.match_type, m.offset, m.length)
+                if key in seen:
                     continue
-                seen_keys.add(key)
+                seen.add(key)
                 comp = _chain_complexity(chain)
                 if max_complexity is not None and comp > max_complexity:
                     continue
@@ -485,6 +497,7 @@ def search_transform_matches(
                     symbolic=symbolic,
                     symbolic_latex=symbolic_latex,
                     transformed_terms=t_snip,
+                    evidence=exact_evidence(q_len, m.length, query_start=None, comparison_space="transformed_query"),
                 )
 
                 best_key = (with_desc.id, with_desc.match_type)
@@ -495,9 +508,11 @@ def search_transform_matches(
                 elif with_desc.score is not None:
                     # Prefer higher score; tie-break to simpler chain to keep results stable.
                     eps = 1e-12
-                    if with_desc.score > (prev.score + eps):
+                    new_score = evidence_score(with_desc.score, with_desc.evidence)
+                    old_score = evidence_score(prev.score, prev.evidence)
+                    if new_score > old_score + eps:
                         replace_best = True
-                    elif abs(with_desc.score - prev.score) <= eps:
+                    elif abs(new_score - old_score) <= eps:
                         new_c = with_desc.transform_desc.count("∘") if with_desc.transform_desc else 0
                         old_c = prev.transform_desc.count("∘") if prev.transform_desc else 0
                         if new_c < old_c:
@@ -516,10 +531,10 @@ def search_transform_matches(
                     # family floods results (e.g. scale/shift on the full DB). Always run
                     # through all 1-step transforms first so we keep classic explanations
                     # (diff, partial_sum, etc.) in play.
-                    if one_step_done >= one_step_total:
-                        return _trim_transform_results(list(best_by_key.values()), limit)
+                    if one_steps_done:
+                        return finish()
 
-        return _trim_transform_results(list(best_by_key.values()), limit)
+        return finish()
     finally:
         if db_conn is not None:
             db_conn.close()
@@ -529,7 +544,7 @@ def _sorted_transform_results(results: List[Match]) -> List[Match]:
     return sorted(
         results,
         key=lambda m: (
-            -(m.score if m.score is not None else 0),
+            -evidence_score(m.score, m.evidence),
             m.transform_desc.count("∘") if m.transform_desc else 0,
             0 if m.match_type == "prefix" else 1,
             m.offset,

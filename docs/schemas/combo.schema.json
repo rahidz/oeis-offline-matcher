@@ -43,10 +43,29 @@
     }
   },
   "$defs": {
+    "matchEvidence": {
+      "type": ["object", "null"],
+      "required": ["query_terms", "checked_terms", "comparison_space", "compared_terms", "matched_terms", "agreement", "query_start"],
+      "properties": {
+        "query_terms": { "type": "integer", "minimum": 0 },
+        "checked_terms": { "type": "integer", "minimum": 0 },
+        "comparison_space": { "enum": ["query", "transformed_query"] },
+        "compared_terms": { "type": "integer", "minimum": 0 },
+        "matched_terms": { "type": "integer", "minimum": 0 },
+        "agreement": { "enum": ["exact", "approximate", "disagreement"] },
+        "query_start": { "type": ["integer", "null"], "minimum": 0 },
+        "first_disagreement": { "type": "integer", "minimum": 0 },
+        "fit_terms": { "type": "integer", "minimum": 0 },
+        "holdout_terms": { "type": "integer", "minimum": 1 },
+        "holdout_matched": { "type": "integer", "minimum": 0 },
+        "holdout_error": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
     "combination": {
       "type": "object",
       "required": ["ids", "names", "coeffs", "shifts", "length", "score", "expression"],
       "properties": {
+        "evidence": { "$ref": "#/$defs/matchEvidence" },
         "ids": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 3 },
         "names": { "type": "array", "items": { "type": ["string", "null"] }, "minItems": 2, "maxItems": 3 },
         "coeffs": { "type": "array", "items": { "type": "string" } },

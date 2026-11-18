@@ -162,6 +162,7 @@ def init_db(db_path: Path, *, create_indexes: bool = True) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("DROP TABLE IF EXISTS sequences")
+        conn.execute("DROP TABLE IF EXISTS affine_signatures")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sequences (
@@ -591,6 +592,7 @@ def iter_sequences_filtered(
     growth_max: float | None = None,
     order_by_length_distance_to: int | None = None,
     limit: int | None = None,
+    after_id: str | None = None,
 ) -> Iterator[SequenceRecord]:
     """
     Stream sequences filtered by stored invariants.
@@ -623,6 +625,9 @@ def iter_sequences_filtered(
 
         clauses = []
         params: list = []
+        if after_id is not None:
+            clauses.append("id > ?")
+            params.append(after_id)
         if sign_pattern:
             clauses.append("sign_pattern = ?")
             params.append(sign_pattern)
@@ -711,7 +716,9 @@ def iter_sequences_filtered(
             )
 
 
-def iter_sequences_by_prefix(db_path: Path, prefix_terms: list[int]) -> Iterator[SequenceRecord]:
+def iter_sequences_by_prefix(
+    db_path: Path, prefix_terms: list[int], *, after_id: str | None = None,
+) -> Iterator[SequenceRecord]:
     """
     Stream sequences whose prefix matches the provided terms.
 
@@ -753,6 +760,9 @@ def iter_sequences_by_prefix(db_path: Path, prefix_terms: list[int]) -> Iterator
             end = prefix_txt + ",\uffff"
             where = "(prefix5 = ? OR (prefix5 >= ? AND prefix5 < ?))"
             params = (prefix_txt, start, end)
+        if after_id is not None:
+            where += " AND id > ?"
+            params = (*params, after_id)
         for row in conn.execute(f"SELECT {select} FROM sequences WHERE {where} ORDER BY id", params):
             terms = [int(x) for x in row["terms"].split(",")] if row["terms"] else []
             offset = None

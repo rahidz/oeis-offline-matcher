@@ -24,6 +24,8 @@ class _UIParser(HTMLParser):
         self.expert_labels = 0
         self.expert_controls = 0
         self.expert_help: list[str] = []
+        self.flags: dict[str, set[str]] = {}
+        self.command = None
         self._in_analyze_expert_controls = False
 
     def handle_starttag(self, tag, attrs):
@@ -37,7 +39,11 @@ class _UIParser(HTMLParser):
         if tag in {"input", "select", "textarea"} and self._in_analyze_expert_controls:
             self.expert_controls += 1
         if tag == "form" and values.get("data-command"):
-            self.commands.add(values["data-command"])
+            self.command = values["data-command"]
+            self.commands.add(self.command)
+            self.flags[self.command] = set()
+        if self.command and "data-flag" in values:
+            self.flags[self.command].add(values["data-flag"])
         if tag in {"link", "script"}:
             self.assets.add(values.get("href") or values.get("src"))
         if tag == "input" and values.get("name") == "preset":
@@ -46,6 +52,8 @@ class _UIParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "details" and self._in_analyze_expert_controls:
             self._in_analyze_expert_controls = False
+        if tag == "form":
+            self.command = None
 
 
 def _request(handler, method, path, body=b"", content_type=None, extra_headers=None):
@@ -132,6 +140,7 @@ def test_home_exposes_every_workflow_and_search_profile():
     parser.feed(resources.files("oeis_matcher").joinpath("web_assets", "index.html").read_text())
 
     assert parser.commands == web.COMMANDS
+    assert {"affine", "affine-index", "bwindow", "opportunities"} <= parser.commands & web.JSON_COMMANDS
     assert parser.profiles == {"fast", "deep", "max"}
     assert {"/app.css", "/app.js"} <= parser.assets
 
@@ -140,14 +149,17 @@ def test_every_analyze_expert_control_has_hover_help():
     parser = _UIParser()
     parser.feed(resources.files("oeis_matcher").joinpath("web_assets", "index.html").read_text())
 
-    assert parser.expert_labels == parser.expert_controls == 42
+    assert parser.expert_labels == parser.expert_controls
     assert len(parser.expert_help) == parser.expert_labels
+    assert {"--bfile-windows", "--bfile-db", "--prediction-horizon", "--index-origin", "--term-costs", "--max-term-cost"} <= parser.flags["analyze"]
 
 
 def test_every_sequence_search_exposes_excluded_ids():
-    html = resources.files("oeis_matcher").joinpath("web_assets", "index.html").read_text()
+    parser = _UIParser()
+    parser.feed(resources.files("oeis_matcher").joinpath("web_assets", "index.html").read_text())
 
-    assert html.count('data-flag="--exclude-ids"') == 4
+    for command in ("match", "tsearch", "combo", "analyze", "affine"):
+        assert "--exclude-ids" in parser.flags[command]
 
 
 def test_web_assets_are_package_data():
@@ -434,3 +446,67 @@ def test_serve_handles_termination_and_cleans_up(monkeypatch):
 
     assert handlers == originals
     assert events == ["manager.close", "server.close"]
+
+
+def test_investigation_keeps_full_runs_and_notes_across_server_restart(monkeypatch, tmp_path):
+    db = tmp_path / "investigations.sqlite3"
+    query = list(range(120)) + [10**25]
+    predicted = 10**25 + 1
+    snapshot = {"path": "/test/oeis.db", "bytes": 3200, "mtime_ns": 23}
+    saved_output = {
+        "query": query, "diagnostics": {"run_context": {"snapshot": snapshot}},
+        "next_term": {"first_index": len(query), "hypotheses": [{"key": "model", "predictions": [predicted]}]},
+    }
+    answer = iter([saved_output, {"query": query + [predicted]}])
+
+    def popen(*_args, **_kwargs):
+        release = threading.Event()
+        release.set()
+        return _Process(release, threading.Event(), stdout=json.dumps(next(answer)))
+
+    monkeypatch.setattr(web.subprocess, "Popen", popen)
+    monkeypatch.setattr(web, "MAX_OUTPUT", 32)  # Analysis JSON remains complete.
+    manager = web.JobManager(investigations_path=db)
+    handler = web.make_handler(manager)
+    args = ["--fast", "--show-terms=0", "--", ",".join(map(str, query))]
+    first = manager.start("analyze", args)["id"]
+    _wait_for(manager, first, "completed")
+    status, _, body = _request(handler, "POST", "/api/investigations", {"job_id": first}, "application/json")
+    assert status == 201
+    investigation_id = json.loads(body)["id"]
+    path = f"/api/investigations/{investigation_id}"
+    notes = "Check the diagonal.\nKeep the long term and all search settings."
+    status, _, _ = _request(handler, "POST", path, {
+        "title": "Diagonal experiment", "notes": notes, "exclusion": {"key": "other", "label": "Unrelated analogy"},
+    }, "application/json")
+    assert status == 200
+    status, _, body = _request(handler, "POST", "/api/jobs", {
+        "command": "analyze", "args": [*args[:-1], f"{args[-1]},{predicted}"],
+        "investigation_id": investigation_id, "parent_run_id": first,
+    }, "application/json")
+    assert status == 202
+    second = json.loads(body)["id"]
+    _wait_for(manager, second, "completed")
+    manager.close()
+
+    handler = web.make_handler(web.JobManager(investigations_path=db))
+    status, _, body = _request(handler, "GET", path)
+    assert status == 200
+    recovered = json.loads(body)
+    assert (recovered["title"], recovered["notes"], recovered["ruled_out"]) == (
+        "Diagonal experiment", notes, {"other": "Unrelated analogy"},
+    )
+    assert [(run["id"], run["parent_id"], run["term_count"]) for run in recovered["runs"]] == [
+        (second, first, len(query) + 1), (first, None, len(query)),
+    ]
+    status, _, body = _request(handler, "GET", f"{path}/runs/{first}")
+    assert status == 200
+    restored = json.loads(body)
+    assert restored["args"] == args
+    assert restored["output"]["query"] == query[:-1] + [str(query[-1])]
+    assert restored["output"]["diagnostics"]["run_context"]["snapshot"] == snapshot
+    assert restored["output"]["next_term"]["hypotheses"][0]["predictions"] == [str(predicted)]
+    status, _, body = _request(handler, "POST", path, {
+        "exclusion": {"key": "other", "label": None},
+    }, "application/json")
+    assert status == 200 and json.loads(body)["ruled_out"] == {}

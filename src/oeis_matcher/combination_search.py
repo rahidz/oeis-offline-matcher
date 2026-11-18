@@ -10,7 +10,9 @@ import sqlite3
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+from .evidence import evidence_score, exact_evidence
 from .models import CombinationMatch, SequenceQuery, SequenceRecord
+from .search_cursor import SearchCursor
 from .transforms import diff_transform, partial_sum_transform
 
 
@@ -121,9 +123,9 @@ def _get_shifted_prefix_index(
     key = (str(Path(db_path).resolve()), prefix_len, max_shift)
     cached = _SHIFTED_PREFIX_INDEX_CACHE.get(key)
     if cached is not None:
-        if cached.complete or deadline_s is None:
+        if cached.complete:
             return cached
-        if time_fn() >= deadline_s:
+        if deadline_s is not None and time_fn() >= deadline_s:
             return cached
         index = cached
     else:
@@ -204,9 +206,9 @@ def _get_prefix_index(
     key = (str(Path(db_path).resolve()), int(prefix_len))
     cached = _PREFIX_INDEX_CACHE.get(key)
     if cached is not None:
-        if cached.complete or deadline_s is None:
+        if cached.complete:
             return cached
-        if time_fn() >= deadline_s:
+        if deadline_s is not None and time_fn() >= deadline_s:
             return cached
         index = cached
     else:
@@ -611,9 +613,11 @@ def _build_linear_match(
     target_terms: Sequence[int],
     *,
     length: int,
+    query_length: int,
     snippet_len: int | None,
     min_score: float | None,
     max_complexity: float | None,
+    query_start: int = 0,
 ) -> CombinationMatch | None:
     if max_complexity is not None and _combo_complexity(coeffs, shifts, t_weights=transform_weights) > max_complexity:
         return None
@@ -652,6 +656,7 @@ def _build_linear_match(
         component_transforms=transform_names,
         component_terms=component_terms,
         combined_terms=combined_terms,
+        evidence=exact_evidence(query_length, length, query_start=query_start),
     )
 
 
@@ -886,7 +891,7 @@ def merge_combination_families(
         arr = sorted(
             list(raw),
             key=lambda m: (
-                -(m.score if m.score is not None else 0.0),
+                -evidence_score(m.score, m.evidence),
                 _combo_complexity(m.coeffs, m.shifts),
                 -m.length,
                 m.ids,
@@ -921,8 +926,8 @@ def merge_combination_families(
         while len(chosen) < out_limit:
             made_progress = False
             fam_order = sorted(
-                (f for f in staged.keys() if selected_per_family[f] < quota),
-                key=lambda f: -(staged[f][ptr[f]].score if ptr[f] < len(staged[f]) and staged[f][ptr[f]].score is not None else 0.0),
+                (f for f in staged if selected_per_family[f] < quota and ptr[f] < len(staged[f])),
+                key=lambda f: -evidence_score(staged[f][ptr[f]].score, staged[f][ptr[f]].evidence),
             )
             if not fam_order:
                 break
@@ -962,7 +967,7 @@ def merge_combination_families(
                 i += 1
         leftovers.sort(
             key=lambda fm: (
-                -(fm[1].score if fm[1].score is not None else 0.0),
+                -evidence_score(fm[1].score, fm[1].evidence),
                 _combo_complexity(fm[1].coeffs, fm[1].shifts),
                 -fm[1].length,
                 fm[0],
@@ -994,7 +999,7 @@ def _sorted_and_trim(
 
     results.sort(
         key=lambda m: (
-            -m.score,
+            -evidence_score(m.score, m.evidence),
             _combo_complexity(m.coeffs, m.shifts),
             -(m.latex_expression is not None),
             -m.length,
@@ -1143,12 +1148,14 @@ def search_two_sequence_combinations(
     min_score: float | None = None,
     max_complexity: float | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """
     Brute-force search for integer linear combinations of two sequences that equal the query prefix.
     Supports forward drops and optional backward shifts (negative indices) up to max_shift_back.
     `max_checks` bounds the number of coefficient/shift evaluations to keep latency predictable.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < query.min_match_length or qlen == 0:
@@ -1170,10 +1177,11 @@ def search_two_sequence_combinations(
     if max_candidates is not None:
         records = records[:max_candidates]
 
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
-    checks = 0
+    results = cursor.matches
+    seen = cursor.seen
+    checks = cursor.checks
     t_start = time_fn()
+    deadline = t_start + max_time_s if max_time_s is not None else None
 
     shift_vals = _shift_values(max_shift, max_shift_back)
     transforms = list(component_transforms or [t for t in _default_component_transforms() if t.name == "id"])
@@ -1190,14 +1198,14 @@ def search_two_sequence_combinations(
     #
     # We still keep enumeration deterministic and avoid symmetric duplicates for
     # self-pairs below.
-    for rec1, rec2 in combinations_with_replacement(records, 2):
-        for t1 in transforms:
+    for pair_index, (rec1, rec2) in cursor.seek(combinations_with_replacement(records, 2)):
+        for j, t1 in cursor.seek(transforms, (pair_index,)):
             seq1 = transformed.get(rec1, t1)
-            for s1 in shift_vals:
+            for k, s1 in cursor.seek(shift_vals, (pair_index, j)):
                 # If any shift is negative we allow partial overlap; otherwise require full-length match.
-                for t2 in transforms:
+                for l, t2 in cursor.seek(transforms, (pair_index, j, k)):
                     seq2 = transformed.get(rec2, t2)
-                    for s2 in shift_vals:
+                    for p, s2 in cursor.seek(shift_vals, (pair_index, j, k, l)):
                         if rec1.id == rec2.id:
                             # Skip identical duplicate components; they only create coefficient-sum variants.
                             if t1.name == t2.name and s1 == s2:
@@ -1205,7 +1213,7 @@ def search_two_sequence_combinations(
                             # Avoid symmetric duplicates for self-pairs (same underlying sequence).
                             if (t1.name, s1) > (t2.name, s2):
                                 continue
-                        if max_time_s is not None and (time_fn() - t_start) > max_time_s:
+                        if cursor.step((pair_index, j, k, l, p), deadline, time_fn, checks):
                             return _sorted_and_trim(results, limit)
                         span = _aligned_span(
                             len(query.terms),
@@ -1247,6 +1255,8 @@ def search_two_sequence_combinations(
                                 aligned_terms=(slice1, slice2),
                                 target_terms=q_slice,
                                 length=match_len,
+                                query_length=qlen,
+                                query_start=q_start,
                                 snippet_len=snippet_len,
                                 min_score=min_score,
                                 max_complexity=max_complexity,
@@ -1388,6 +1398,8 @@ def search_two_sequence_combinations(
                                     ),
                                     target_terms=query.terms[q_start : q_start + match_len],
                                     length=match_len,
+                                    query_length=qlen,
+                                    query_start=q_start,
                                     snippet_len=snippet_len,
                                     min_score=min_score,
                                     max_complexity=max_complexity,
@@ -1402,8 +1414,6 @@ def search_two_sequence_combinations(
                             # Degenerate case (det==0 for all row pairs): brute force.
                             for a in coeff_list:
                                 for b in coeff_list:
-                                    if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                                        return _sorted_and_trim(results, limit)
                                     checks += 1
                                     if max_checks is not None and checks > max_checks:
                                         return _sorted_and_trim(results, limit)
@@ -1447,6 +1457,8 @@ def search_two_sequence_combinations(
                                         ),
                                         target_terms=query.terms[q_start : q_start + match_len],
                                         length=match_len,
+                                        query_length=qlen,
+                                        query_start=q_start,
                                         snippet_len=snippet_len,
                                         min_score=min_score,
                                         max_complexity=max_complexity,
@@ -1579,8 +1591,10 @@ def search_pointwise_two_sequence_combinations(
     min_score: float | None = None,
     max_complexity: float | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """Search pointwise combinations like a(n)=op(S1,S2): mul/gcd/lcm on aligned terms."""
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < query.min_match_length or qlen == 0:
@@ -1596,10 +1610,11 @@ def search_pointwise_two_sequence_combinations(
     if max_candidates is not None:
         records = records[:max_candidates]
 
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
-    checks = 0
+    results = cursor.matches
+    seen = cursor.seen
+    checks = cursor.checks
     t_start = time_fn()
+    deadline = t_start + max_time_s if max_time_s is not None else None
 
     shift_vals = range(-max_shift_back, max_shift + 1)
     transforms = list(component_transforms or [t for t in _default_component_transforms() if t.name == "id"])
@@ -1608,21 +1623,21 @@ def search_pointwise_two_sequence_combinations(
     if snippet_len is None:
         snippet_len = len(query.terms)
 
-    for rec1, rec2 in combinations_with_replacement(records, 2):
+    for pair_index, (rec1, rec2) in cursor.seek(combinations_with_replacement(records, 2)):
         same_rec = rec1.id == rec2.id
-        for t1 in transforms:
+        for j, t1 in cursor.seek(transforms, (pair_index,)):
             seq1 = transformed.get(rec1, t1)
-            for s1 in shift_vals:
-                for t2 in transforms:
+            for k, s1 in cursor.seek(shift_vals, (pair_index, j)):
+                for l, t2 in cursor.seek(transforms, (pair_index, j, k)):
                     seq2 = transformed.get(rec2, t2)
-                    for s2 in shift_vals:
+                    for p, s2 in cursor.seek(shift_vals, (pair_index, j, k, l)):
                         if same_rec:
                             # Avoid symmetric duplicates for self-pairs, where multiplication/gcd/lcm are commutative.
                             key1 = (t1.weight, t1.name, s1)
                             key2 = (t2.weight, t2.name, s2)
                             if key1 > key2:
                                 continue
-                        if max_time_s is not None and (time_fn() - t_start) > max_time_s:
+                        if cursor.step((pair_index, j, k, l, p), deadline, time_fn, checks):
                             return _sorted_and_trim(results, limit)
                         span = _aligned_span(
                             len(query.terms),
@@ -1748,6 +1763,7 @@ def search_pointwise_two_sequence_combinations(
                                     component_transforms=tnames_c,
                                     component_terms=comp_terms_c,
                                     combined_terms=combined_terms,
+                                    evidence=exact_evidence(qlen, match_len, query_start=q_start),
                                 )
                             )
                             )
@@ -1773,6 +1789,7 @@ def search_pointwise_two_sequence_combinations_expanded(
     dedupe_family: bool = True,
     exclude_ids: Iterable[str] | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """
     Expanded DB-wide pointwise search for combinations like:
@@ -1789,6 +1806,7 @@ def search_pointwise_two_sequence_combinations_expanded(
       - looks up candidate Bs via the DB-wide prefix index,
       - verifies the full query length.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < max(query.min_match_length, 5) or qlen == 0:
@@ -1814,8 +1832,9 @@ def search_pointwise_two_sequence_combinations_expanded(
 
     prefix_len = 5
     index = _get_shifted_prefix_index(Path(db_path), prefix_len, max_shift, deadline_s=deadline_s, time_fn=time_fn)
-    if deadline_s is not None and time_fn() >= deadline_s:
-        return []
+    if not index.complete or cursor.step(cursor.resume, deadline_s, time_fn):
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit, dedupe_family=dedupe_family)
 
     # Only consider shifts that are actually available in the DB schema/index.
     shifts = tuple(s for s in shifts if s in index.shifts)
@@ -1860,20 +1879,20 @@ def search_pointwise_two_sequence_combinations_expanded(
         snippet_len = len(query.terms)
 
     fetcher = _SequenceFetcher(Path(db_path))
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
+    results = cursor.matches
+    seen = cursor.seen
 
     try:
-        for idx1 in scan_order:
-            if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                break
+        for i, idx1 in cursor.seek(scan_order):
+            if cursor.step((i,), deadline_s, time_fn):
+                return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
             id1 = index.ids[idx1]
             len1 = index.lengths[idx1]
 
             rec1: SequenceRecord | None = None
             bad_rec1 = False
 
-            for s1 in shifts:
+            for j, s1 in cursor.seek(shifts, (i,)):
                 if bad_rec1:
                     break
                 if len1 < qlen + s1:
@@ -1912,14 +1931,14 @@ def search_pointwise_two_sequence_combinations_expanded(
                         bad_rec1 = True
                         break
 
-                for s2 in shifts:
-                    if max_time_s is not None and (time_fn() - t_start) > max_time_s:
+                for k, s2 in cursor.seek(shifts, (i, j)):
+                    if cursor.step((i, j, k), deadline_s, time_fn):
                         return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                     idxs2 = _prefix_locations(index.by_prefix_by_shift[s2], needed_key)
                     if not idxs2:
                         continue
-                    for idx2 in idxs2:
-                        if max_time_s is not None and (time_fn() - t_start) > max_time_s:
+                    for l, idx2 in cursor.seek(idxs2, (i, j, k)):
+                        if cursor.step((i, j, k, l), deadline_s, time_fn):
                             return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                         id2 = index.ids[idx2]
                         if id2 in excluded:
@@ -2000,6 +2019,7 @@ def search_pointwise_two_sequence_combinations_expanded(
                                 component_transforms=tnames_c,
                                 component_terms=comp_terms_c,
                                 combined_terms=combined_terms,
+                                evidence=exact_evidence(qlen, qlen),
                             ))
                         )
                         if on_match is not None:
@@ -2028,6 +2048,7 @@ def search_convolution_two_sequence_combinations(
     min_score: float | None = None,
     max_complexity: float | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """Search Cauchy/Dirichlet convolutions a(n) of two sequences.
 
@@ -2035,6 +2056,7 @@ def search_convolution_two_sequence_combinations(
     For Dirichlet, c(n) = sum_{d|n} A(d) B(n/d) using 1-based n with seq[i]=A(i+1).
     Strong caps: disabled for long queries via `max_length`, and bounded by max_candidates/max_checks/max_time_s.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < query.min_match_length or qlen == 0:
@@ -2052,10 +2074,11 @@ def search_convolution_two_sequence_combinations(
     if max_candidates is not None:
         records = records[:max_candidates]
 
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
-    checks = 0
+    results = cursor.matches
+    seen = cursor.seen
+    checks = cursor.checks
     t_start = time_fn()
+    deadline = t_start + max_time_s if max_time_s is not None else None
 
     transforms = list(component_transforms or [t for t in _default_component_transforms() if t.name == "id"])
     transformed = _TransformedSequenceCache()
@@ -2063,11 +2086,11 @@ def search_convolution_two_sequence_combinations(
     if snippet_len is None:
         snippet_len = len(query.terms)
 
-    for rec1, rec2 in combinations_with_replacement(records, 2):
+    for i, (rec1, rec2) in cursor.seek(combinations_with_replacement(records, 2)):
         same_rec = rec1.id == rec2.id
-        for t1 in transforms:
+        for j, t1 in cursor.seek(transforms, (i,)):
             seq1 = transformed.get(rec1, t1)
-            for t2 in transforms:
+            for k, t2 in cursor.seek(transforms, (i, j)):
                 if same_rec:
                     # Avoid symmetric duplicates for self-pairs (A * B == B * A).
                     key1 = (t1.weight, t1.name)
@@ -2075,8 +2098,8 @@ def search_convolution_two_sequence_combinations(
                     if key1 > key2:
                         continue
                 seq2 = transformed.get(rec2, t2)
-                for op in ops:
-                    if max_time_s is not None and (time_fn() - t_start) > max_time_s:
+                for l, op in cursor.seek(ops, (i, j, k)):
+                    if cursor.step((i, j, k, l), deadline, time_fn, checks):
                         return _sorted_and_trim(results, limit)
                     checks += 1
                     if max_checks is not None and checks > max_checks:
@@ -2133,6 +2156,7 @@ def search_convolution_two_sequence_combinations(
                             component_transforms=tnames_c,
                             component_terms=comp_terms_c,
                             combined_terms=combined_terms,
+                            evidence=exact_evidence(qlen, qlen),
                         )
                     )
                     )
@@ -2162,11 +2186,13 @@ def search_three_sequence_combinations(
     min_score: float | None = None,
     max_complexity: float | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """
     Brute-force search for integer linear combinations of three sequences equal to the query prefix.
     Much heavier than the two-sequence search; defaults are stricter.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < query.min_match_length or qlen == 0:
@@ -2183,10 +2209,11 @@ def search_three_sequence_combinations(
     if max_candidates is not None:
         records = records[:max_candidates]
 
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
-    checks = 0
+    results = cursor.matches
+    seen = cursor.seen
+    checks = cursor.checks
     t_start = time_fn()
+    deadline = t_start + max_time_s if max_time_s is not None else None
 
     shift_vals = _shift_values(max_shift, max_shift_back)
     transforms = list(component_transforms or [t for t in _default_component_transforms() if t.name == "id"])
@@ -2210,17 +2237,12 @@ def search_three_sequence_combinations(
     # - uses a short prefix key (up to 5 terms),
     # - still verifies the full aligned prefix length (match_len).
     #
-    # It is intentionally conservative and bounded by the same max_time/max_checks
-    # guards as the slow path.
-    # Keep this early stage small: it should find easy wins quickly, not spend
-    # minutes exploring coefficient grids when no plain triple exists.
-    if max_time_s is None:
-        fast_cap_s = 1.0
-    else:
-        fast_cap_s = max(0.0, min(2.0, 0.2 * float(max_time_s)))
-
+    # A fixed probe count keeps the fast/general split stable across time slices.
+    # The general pass still covers identities omitted by the fast pass.
+    fast_probes = cursor.work
+    fast_probe_limit = 32_768
     id_t = next((t for t in transforms if t.name == "id"), None)
-    if id_t is not None and fast_cap_s > 0 and qlen >= query.min_match_length and qlen >= 3:
+    if cursor.resume[:1] != (1,) and id_t is not None and qlen >= query.min_match_length and qlen >= 3:
         prefix_len = min(5, qlen)
         if prefix_len >= 3:
             q_prefix = tuple(int(q[i]) for i in range(prefix_len))
@@ -2240,22 +2262,21 @@ def search_three_sequence_combinations(
             coeff_order = sorted({int(c) for c in coeff_list}, key=lambda c: (abs(c), c))
             fast_coeffs = coeff_order[: min(len(coeff_order), 6)]
             fast_coeff_nonzero = [c for c in fast_coeffs if c != 0]
-            fast_deadline_s = t_start + float(fast_cap_s)
 
             if fast_coeffs and fast_coeff_nonzero and eligible:
                 # Enumerate i<j<k (indices into `records`) so we can pre-seed `seen`
                 # in the same shape as the slow path and avoid re-discovering the
                 # same (id,id,id,0,0,0) triples later.
-                for pos_i, idx1 in enumerate(eligible):
-                    if time_fn() >= fast_deadline_s:
+                for pos_i, idx1 in cursor.seek(eligible, (0,)):
+                    if fast_probes >= fast_probe_limit:
                         break
                     pref1 = prefixes[idx1]
                     if pref1 is None:
                         continue
                     rec1 = records[idx1]
                     s1 = rec1.terms
-                    for idx2 in eligible[pos_i + 1 :]:
-                        if time_fn() >= fast_deadline_s:
+                    for pos_j, idx2 in cursor.seek(eligible[pos_i + 1 :], (0, pos_i)):
+                        if fast_probes >= fast_probe_limit:
                             break
                         pref2 = prefixes[idx2]
                         if pref2 is None:
@@ -2263,17 +2284,25 @@ def search_three_sequence_combinations(
                         rec2 = records[idx2]
                         s2 = rec2.terms
 
-                        for a in fast_coeffs:
-                            for b in fast_coeffs:
+                        for pos_a, a in cursor.seek(fast_coeffs, (0, pos_i, pos_j)):
+                            if fast_probes >= fast_probe_limit:
+                                break
+                            for pos_b, b in cursor.seek(fast_coeffs, (0, pos_i, pos_j, pos_a)):
+                                if fast_probes >= fast_probe_limit:
+                                    break
                                 if a == 0 and b == 0:
                                     continue
                                 # Compute residual prefix for the third component:
                                 #   residual = q_prefix - a*pref1 - b*pref2
                                 residual = [qv - a * x - b * y for qv, x, y in zip(q_prefix, pref1, pref2)]
 
-                                for c in fast_coeff_nonzero:
-                                    if time_fn() >= fast_deadline_s:
+                                for pos_c, c in cursor.seek(fast_coeff_nonzero, (0, pos_i, pos_j, pos_a, pos_b)):
+                                    if fast_probes >= fast_probe_limit:
                                         break
+                                    cursor.work = fast_probes
+                                    if cursor.step((0, pos_i, pos_j, pos_a, pos_b, pos_c), deadline, time_fn, checks):
+                                        return _sorted_and_trim(results, limit)
+                                    fast_probes += 1
                                     comp_val = _combo_complexity((a, b, c), (0, 0, 0), t_weights=(0.0, 0.0, 0.0))
                                     if max_complexity is not None and comp_val > max_complexity:
                                         continue
@@ -2296,8 +2325,6 @@ def search_three_sequence_combinations(
                                         # the same triple multiple ways.
                                         if idx3 <= idx2:
                                             continue
-                                        if time_fn() >= fast_deadline_s:
-                                            break
 
                                         checks += 1
                                         if max_checks is not None and checks > max_checks:
@@ -2339,6 +2366,7 @@ def search_three_sequence_combinations(
                                             aligned_terms=(s1, s2, s3),
                                             target_terms=q,
                                             length=match_len,
+                                            query_length=qlen,
                                             snippet_len=snippet_len,
                                             min_score=min_score,
                                             max_complexity=max_complexity,
@@ -2354,16 +2382,16 @@ def search_three_sequence_combinations(
     record_triples = (
         combinations_with_replacement(records, 3) if allow_self_reference else combinations(records, 3)
     )
-    for rec1, rec2, rec3 in record_triples:
-        for t1 in transforms:
+    for trio_index, (rec1, rec2, rec3) in cursor.seek(record_triples, (1,)):
+        for j, t1 in cursor.seek(transforms, (1, trio_index)):
             seq1 = transformed.get(rec1, t1)
-            for s1 in shift_vals:
-                for t2 in transforms:
+            for k, s1 in cursor.seek(shift_vals, (1, trio_index, j)):
+                for l, t2 in cursor.seek(transforms, (1, trio_index, j, k)):
                     seq2 = transformed.get(rec2, t2)
-                    for s2 in shift_vals:
-                        for t3 in transforms:
+                    for m2, s2 in cursor.seek(shift_vals, (1, trio_index, j, k, l)):
+                        for n, t3 in cursor.seek(transforms, (1, trio_index, j, k, l, m2)):
                             seq3 = transformed.get(rec3, t3)
-                            for s3 in shift_vals:
+                            for p, s3 in cursor.seek(shift_vals, (1, trio_index, j, k, l, m2, n)):
                                 # Symmetry guards for repeated component ids.
                                 if rec1.id == rec2.id and (t1.name, s1) > (t2.name, s2):
                                     continue
@@ -2377,7 +2405,7 @@ def search_three_sequence_combinations(
                                     # Same component repeated three times only
                                     # yields merged-coefficient variants.
                                     continue
-                                if max_time_s is not None and (time_fn() - t_start) > max_time_s:
+                                if cursor.step((1, trio_index, j, k, l, m2, n, p), deadline, time_fn, checks):
                                     return _sorted_and_trim(results, limit)
                                 span = _aligned_span(
                                     len(query.terms),
@@ -2510,8 +2538,6 @@ def search_three_sequence_combinations(
                                     if triple is None:
                                         continue
                                     a, b, c = triple
-                                    if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                                        return _sorted_and_trim(results, limit)
                                     if use_rational:
                                         checks += 1
                                     else:
@@ -2570,6 +2596,8 @@ def search_three_sequence_combinations(
                                         ),
                                         target_terms=query.terms[q_start : q_start + match_len],
                                         length=match_len,
+                                        query_length=qlen,
+                                        query_start=q_start,
                                         snippet_len=snippet_len,
                                         min_score=min_score,
                                         max_complexity=max_complexity,
@@ -2638,6 +2666,7 @@ def search_two_sequence_combinations_expanded(
     dedupe_family: bool = True,
     exclude_ids: Iterable[str] | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """
     Expanded pair search that uses the DB-wide prefix index, rather than the
@@ -2654,6 +2683,7 @@ def search_two_sequence_combinations_expanded(
     - uses the first 5 query terms as a key (requires len(query) >= 5),
       then verifies the full query.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < max(query.min_match_length, 5) or qlen == 0:
@@ -2674,8 +2704,9 @@ def search_two_sequence_combinations_expanded(
     prefix_len = 5
     max_shift = max(0, int(max_shift))
     index = _get_shifted_prefix_index(Path(db_path), prefix_len, max_shift, deadline_s=deadline_s, time_fn=time_fn)
-    if deadline_s is not None and time_fn() >= deadline_s:
-        return []
+    if not index.complete or cursor.step(cursor.resume, deadline_s, time_fn):
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit, dedupe_family=dedupe_family)
     q_prefix = tuple(int(q[i]) for i in range(prefix_len))
 
     coeff_order = sorted(set(coeff_list), key=lambda c: (abs(c), c))
@@ -2701,8 +2732,7 @@ def search_two_sequence_combinations_expanded(
         scan_cache[stride] = out
         return out
 
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
+    results = cursor.matches
 
     # Progressive scan order (avoid processing the same idx1 multiple times when
     # stride_order is e.g. 100,50,20,...,1). The priority still prefers "nice"
@@ -2718,9 +2748,9 @@ def search_two_sequence_combinations_expanded(
 
     fetcher = _SequenceFetcher(Path(db_path))
     try:
-        for idx1 in scan_order:
-            if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                break
+        for i, idx1 in cursor.seek(scan_order):
+            if cursor.step((i,), deadline_s, time_fn):
+                return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
             rec1: SequenceRecord | None = None
             bad_rec1 = False
 
@@ -2732,11 +2762,11 @@ def search_two_sequence_combinations_expanded(
             if not shifts:
                 shifts = [0]
 
-            for s1_shift in shifts:
+            for j, s1_shift in cursor.seek(shifts, (i,)):
                 if bad_rec1:
                     break
-                if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                    break
+                if cursor.step((i, j), deadline_s, time_fn):
+                    return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                 if len1 < qlen + s1_shift:
                     continue
                 pref1_key = index.prefixes_by_shift[s1_shift][idx1]
@@ -2746,17 +2776,17 @@ def search_two_sequence_combinations_expanded(
                 if pref1 is None:
                     continue
 
-                for a in coeff_order:
+                for k, a in cursor.seek(coeff_order, (i, j)):
                     if bad_rec1:
                         break
-                    if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                        break
-                    for b in coeff_order:
-                        if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                            break
-                        for s2_shift in shifts:
-                            if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                                break
+                    if cursor.step((i, j, k), deadline_s, time_fn):
+                        return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
+                    for l, b in cursor.seek(coeff_order, (i, j, k)):
+                        if cursor.step((i, j, k, l), deadline_s, time_fn):
+                            return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
+                        for m2, s2_shift in cursor.seek(shifts, (i, j, k, l)):
+                            if cursor.step((i, j, k, l, m2), deadline_s, time_fn):
+                                return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                             comp_val = _combo_complexity((a, b), (s1_shift, s2_shift), t_weights=(0.0, 0.0))
                             if max_complexity is not None and comp_val > max_complexity:
                                 continue
@@ -2776,7 +2806,9 @@ def search_two_sequence_combinations_expanded(
 
                             s1_terms = rec1.terms[s1_shift : s1_shift + qlen]
 
-                            for idx2 in idxs2:
+                            for n, idx2 in cursor.seek(idxs2, (i, j, k, l, m2)):
+                                if cursor.step((i, j, k, l, m2, n), deadline_s, time_fn):
+                                    return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                                 if idx2 < idx1:
                                     continue
                                 if idx2 == idx1:
@@ -2787,11 +2819,6 @@ def search_two_sequence_combinations_expanded(
                                 len2 = index.lengths[idx2]
                                 if len2 < qlen + s2_shift:
                                     continue
-
-                                key = (id1, id2, a, b, s1_shift, s2_shift)
-                                if key in seen:
-                                    continue
-                                seen.add(key)
 
                                 rec2 = fetcher.get(id2)
                                 if not rec2 or len(rec2.terms) < (qlen + s2_shift):
@@ -2819,6 +2846,7 @@ def search_two_sequence_combinations_expanded(
                                     aligned_terms=(s1_terms, s2_terms),
                                     target_terms=q,
                                     length=qlen,
+                                    query_length=qlen,
                                     snippet_len=snippet_len,
                                     min_score=min_score,
                                     max_complexity=max_complexity,
@@ -2924,6 +2952,7 @@ def search_three_sequence_combinations_expanded(
     max_complexity: float | None = None,
     exclude_ids: Iterable[str] | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """
     Expanded triple search that uses the DB-wide prefix index, rather than the
@@ -2939,6 +2968,7 @@ def search_three_sequence_combinations_expanded(
     - uses the first 5 query terms as a key (requires len(query) >= 5),
       then verifies the full query.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < max(query.min_match_length, 5) or qlen == 0:
@@ -2958,8 +2988,9 @@ def search_three_sequence_combinations_expanded(
 
     prefix_len = 5
     index = _get_prefix_index(Path(db_path), prefix_len, deadline_s=deadline_s, time_fn=time_fn)
-    if deadline_s is not None and time_fn() >= deadline_s:
-        return []
+    if not index.complete or cursor.step(cursor.resume, deadline_s, time_fn):
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit)
     q_prefix = tuple(int(q[i]) for i in range(prefix_len))
 
     coeff_order = sorted(set(coeff_list), key=lambda c: (abs(c), c))
@@ -3006,15 +3037,14 @@ def search_three_sequence_combinations_expanded(
         scan_order=scan_order,
     )
 
-    results: list[CombinationMatch] = []
-    seen: set[tuple] = set()
+    results = cursor.matches
 
     fetcher = _SequenceFetcher(Path(db_path))
     try:
         prefix_int_cache: dict[int, tuple[int, ...]] = {}
-        for _dist, idx3, best_c3 in anchors:
-            if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                break
+        for i, (_dist, idx3, best_c3) in cursor.seek(anchors):
+            if cursor.step((i,), deadline_s, time_fn):
+                return _sorted_and_trim(results, limit)
             id3 = index.ids[idx3]
             pref3_key = index.prefixes[idx3]
             pref3 = prefix_int_cache.get(idx3)
@@ -3030,14 +3060,14 @@ def search_three_sequence_combinations_expanded(
 
             # Try the best coefficient first for this anchor, then the rest by complexity.
             c3_order = [best_c3] + [c for c in coeff_order if c != best_c3]
-            for c3 in c3_order:
-                if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                    break
+            for j, c3 in cursor.seek(c3_order, (i,)):
+                if cursor.step((i, j), deadline_s, time_fn):
+                    return _sorted_and_trim(results, limit)
                 residual_prefix = tuple(qv - c3 * pv for qv, pv in zip(q_prefix, pref3))
 
-                for idx1 in scan_order:
-                    if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                        break
+                for k, idx1 in cursor.seek(scan_order, (i, j)):
+                    if cursor.step((i, j, k), deadline_s, time_fn):
+                        return _sorted_and_trim(results, limit)
                     if idx1 == idx3:
                         continue
                     id1 = index.ids[idx1]
@@ -3052,14 +3082,14 @@ def search_three_sequence_combinations_expanded(
                     bad_rec1 = False
                     s1: list[int] | None = None
 
-                    for b in coeff_order:
+                    for l, b in cursor.seek(coeff_order, (i, j, k)):
                         if bad_rec1:
                             break
-                        if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                            break
-                        for a in coeff_order:
-                            if max_time_s is not None and (time_fn() - t_start) > max_time_s:
-                                break
+                        if cursor.step((i, j, k, l), deadline_s, time_fn):
+                            return _sorted_and_trim(results, limit)
+                        for m2, a in cursor.seek(coeff_order, (i, j, k, l)):
+                            if cursor.step((i, j, k, l, m2), deadline_s, time_fn):
+                                return _sorted_and_trim(results, limit)
                             needed_key = _needed_prefix_key(residual_prefix, a, pref1, b)
                             if needed_key is None:
                                 continue
@@ -3074,7 +3104,9 @@ def search_three_sequence_combinations_expanded(
                                     break
                                 s1 = rec1.terms[:qlen]
 
-                            for idx2 in idxs2:
+                            for n, idx2 in cursor.seek(idxs2, (i, j, k, l, m2)):
+                                if cursor.step((i, j, k, l, m2, n), deadline_s, time_fn):
+                                    return _sorted_and_trim(results, limit)
                                 if idx2 == idx1 or idx2 == idx3:
                                     continue
                                 if index.lengths[idx2] < qlen:
@@ -3082,11 +3114,6 @@ def search_three_sequence_combinations_expanded(
                                 id2 = index.ids[idx2]
                                 if id2 in excluded:
                                     continue
-
-                                key = (id1, id2, id3, a, b, c3)
-                                if key in seen:
-                                    continue
-                                seen.add(key)
 
                                 rec2 = fetcher.get(id2)
                                 if not rec2 or len(rec2.terms) < qlen:
@@ -3118,6 +3145,7 @@ def search_three_sequence_combinations_expanded(
                                     aligned_terms=(s1, s2, s3),
                                     target_terms=q,
                                     length=qlen,
+                                    query_length=qlen,
                                     snippet_len=snippet_len,
                                     min_score=min_score,
                                     max_complexity=max_complexity,
@@ -3151,6 +3179,7 @@ def search_mod_class_combinations(
     max_complexity: float | None = None,
     exclude_ids: Iterable[str] | None = None,
     on_match: Callable[[CombinationMatch], None] | None = None,
+    cursor: SearchCursor | None = None,
 ) -> list[CombinationMatch]:
     """
     Search "mod-class" decompositions of the form:
@@ -3170,6 +3199,7 @@ def search_mod_class_combinations(
     - uses the first 5 terms of each residue-class subsequence as a key, then
       verifies the full residue-class match.
     """
+    cursor = cursor or SearchCursor()
     q = query.terms
     qlen = len(q)
     if qlen < max(query.min_match_length, 5) or qlen == 0:
@@ -3202,11 +3232,11 @@ def search_mod_class_combinations(
         lookup.set_progress_handler(lambda: int(time_fn() >= deadline_s), 2000)
     fetcher = _SequenceFetcher(Path(db_path))
     try:
-        results: list[CombinationMatch] = []
-        seen: set[tuple[int, tuple[str, ...], tuple[int, ...]]] = set()
+        results = cursor.matches
+        seen = cursor.seen
 
-        for m in moduli:
-            if deadline_s is not None and time_fn() >= deadline_s:
+        for mod_index, m in cursor.seek(moduli):
+            if cursor.step((mod_index,), deadline_s, time_fn):
                 break
             try:
                 modulus = int(m)
@@ -3273,16 +3303,16 @@ def search_mod_class_combinations(
                         break
                 cand_by_r.append(uniq)
 
+            if cursor.step((mod_index,), deadline_s, time_fn):
+                break
             if any(not lst for lst in cand_by_r):
                 continue
 
             # Cartesian product across residue classes.
-            scanned = 0
-            for combo in product(*cand_by_r):
-                if deadline_s is not None and time_fn() >= deadline_s:
+            for scanned, combo in cursor.seek(product(*cand_by_r), (mod_index,)):
+                if max_combinations_n is not None and scanned >= max_combinations_n:
                     break
-                scanned += 1
-                if max_combinations_n is not None and scanned > max_combinations_n:
+                if cursor.step((mod_index, scanned), deadline_s, time_fn):
                     break
 
                 ids = tuple(seq_id for seq_id, _s in combo)
@@ -3351,10 +3381,14 @@ def search_mod_class_combinations(
                         component_transforms=t_names,
                         component_terms=comp_terms,
                         combined_terms=combined_terms,
+                        evidence=exact_evidence(qlen, qlen),
                     ))
                 )
                 if on_match is not None:
                     on_match(match)
+
+            if cursor.paused:
+                break
 
         results.sort(
             key=lambda m: (

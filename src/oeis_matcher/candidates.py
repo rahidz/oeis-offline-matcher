@@ -230,7 +230,7 @@ def get_candidate_bucket(
     if "similarity" in provider_order:
         sim_top = max_records if (skip_prefix_filter and max_records is not None) else similar_limit
         sim_candidate_limit: int | None = None
-        if max_records is not None and (skip_prefix_filter or widen_prefilter):
+        if max_records is not None:
             mult = 100 if widen_prefilter else 50
             base = 10000 if widen_prefilter else 5000
             sim_candidate_limit = max(base, int(max_records) * mult)
@@ -238,7 +238,6 @@ def get_candidate_bucket(
             query,
             db_path,
             top_k=sim_top,
-            use_prefix_index=not (skip_prefix_filter or widen_prefilter),
             loosen_nonzero=(skip_prefix_filter or widen_prefilter),
             min_corr=None,
             max_mse=None,

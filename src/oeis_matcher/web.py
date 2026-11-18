@@ -5,6 +5,7 @@ import math
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -19,10 +20,12 @@ from urllib.parse import urlsplit
 
 from .config import load_config
 from .freshness import build_status_report
+from .investigations import InvestigationStore
 
 COMMANDS = {
     "build-index", "sync", "status", "bfetch", "bindex", "bsearch",
     "optimize-db", "match", "tsearch", "combo", "analyze", "selfcheck", "search",
+    "affine", "affine-index", "bwindow", "opportunities",
 }
 JSON_COMMANDS = COMMANDS - {"build-index", "sync"}
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
@@ -57,8 +60,9 @@ def _json_safe(value):
 
 
 class JobManager:
-    def __init__(self, max_history: int = 12):
+    def __init__(self, max_history: int = 12, *, investigations_path: Path = Path("data/investigations.sqlite3")):
         self.max_history = max_history
+        self.investigations = InvestigationStore(investigations_path)
         self.jobs: OrderedDict[str, dict] = OrderedDict()
         self.active_id: str | None = None
         self.workers: dict[str, threading.Thread] = {}
@@ -82,11 +86,18 @@ class JobManager:
             if job_id != self.active_id and self.jobs[job_id]["status"] != "running":
                 del self.jobs[job_id]
 
-    def start(self, command: str, args: list[str]) -> dict:
+    def start(
+        self, command: str, args: list[str], *,
+        investigation_id: str | None = None, parent_run_id: str | None = None,
+    ) -> dict:
         if command not in COMMANDS:
             raise ValueError(f"unsupported command: {command}")
         if not isinstance(args, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in args):
             raise ValueError("args must be an array of strings")
+        if investigation_id is not None or parent_run_id is not None:
+            if command != "analyze" or not isinstance(investigation_id, str) or not isinstance(parent_run_id, str):
+                raise ValueError("an investigation analysis requires an investigation and a parent run")
+            self.investigations.get_run(investigation_id, parent_run_id)
         effective_args = list(args)
         if command in JSON_COMMANDS and "--json" not in effective_args:
             separator = effective_args.index("--") if "--" in effective_args else len(effective_args)
@@ -114,6 +125,8 @@ class JobManager:
                 "process": None,
                 "cancel_requested": False,
             }
+            if investigation_id is not None:
+                job.update(investigation_id=investigation_id, parent_run_id=parent_run_id)
             self.jobs[job_id] = job
             self.active_id = job_id
             self._prune()
@@ -121,6 +134,14 @@ class JobManager:
             self.workers[job_id] = worker
             worker.start()
         return self.get(job_id)
+
+    def _complete(self, job: dict, **changes) -> None:
+        job.update(changes)
+        if job.get("investigation_id"):
+            try:
+                self.investigations.append_run(job["investigation_id"], self._snapshot(job))
+            except (OSError, sqlite3.Error) as exc:
+                job["investigation_save_error"] = str(exc)
 
     def _run(self, job_id: str) -> None:
         with self.lock:
@@ -130,7 +151,7 @@ class JobManager:
         try:
             with self.lock:
                 if job["cancel_requested"] or self.closing:
-                    job.update(status="cancelled", finished_at=_now(), returncode=-signal.SIGTERM)
+                    self._complete(job, status="cancelled", finished_at=_now(), returncode=-signal.SIGTERM)
                     return
             process = subprocess.Popen(
                 argv,
@@ -146,7 +167,7 @@ class JobManager:
                 cancelled = job["cancel_requested"]
             if cancelled:
                 self._stop(process)
-            stdout, stderr, truncated = self._capture(process)
+            stdout, stderr, truncated = self._capture(process, full_stdout=job["command"] == "analyze")
             returncode = process.returncode
             try:
                 output = json.loads(stdout) if stdout.strip() else None
@@ -154,7 +175,8 @@ class JobManager:
             except json.JSONDecodeError:
                 output, output_type = stdout, "text"
             with self.lock:
-                job.update(
+                self._complete(
+                    job,
                     status="cancelled" if job["cancel_requested"] else ("completed" if returncode == 0 else "failed"),
                     finished_at=job["finished_at"] or _now(),
                     returncode=returncode,
@@ -166,7 +188,7 @@ class JobManager:
                 )
         except Exception as exc:
             with self.lock:
-                job.update(status="cancelled" if job["cancel_requested"] else "failed", finished_at=_now(), stderr=str(exc), process=None)
+                self._complete(job, status="cancelled" if job["cancel_requested"] else "failed", finished_at=_now(), stderr=str(exc), process=None)
         finally:
             with self.lock:
                 if self.active_id == job_id:
@@ -175,11 +197,14 @@ class JobManager:
                 self._prune()
 
     @staticmethod
-    def _capture(process: subprocess.Popen) -> tuple[str, str, bool]:
+    def _capture(process: subprocess.Popen, *, full_stdout: bool = False) -> tuple[str, str, bool]:
         captured: dict[str, str] = {}
         truncated = [False]
 
         def read(name: str, stream) -> None:
+            if full_stdout and name == "stdout":
+                captured[name] = stream.read()
+                return
             parts, remaining = [], MAX_OUTPUT
             while chunk := stream.read(64 * 1024):
                 kept = min(len(chunk), remaining)
@@ -329,6 +354,20 @@ def make_handler(manager: JobManager):
                 return self._json(200, _status())
             if path == "/api/jobs":
                 return self._json(200, manager.list())
+            investigation_path = path.strip("/").split("/")
+            if investigation_path[:2] == ["api", "investigations"]:
+                try:
+                    match investigation_path[2:]:
+                        case []:
+                            return self._json(200, manager.investigations.list())
+                        case [investigation_id]:
+                            return self._json(200, manager.investigations.get(investigation_id))
+                        case [investigation_id, "runs", run_id]:
+                            return self._json(200, manager.investigations.get_run(investigation_id, run_id))
+                except KeyError:
+                    return self._json(404, {"error": "investigation or run not found"})
+                except (OSError, sqlite3.Error) as exc:
+                    return self._json(500, {"error": f"Investigation storage: {exc}"})
             job_id = self._job_id()
             if job_id:
                 try:
@@ -340,7 +379,10 @@ def make_handler(manager: JobManager):
         def do_POST(self) -> None:
             if not self._allowed():
                 return self._json(403, {"error": "loopback Host and Origin required"})
-            if urlsplit(self.path).path != "/api/jobs":
+            path = urlsplit(self.path).path.rstrip("/")
+            investigation_path = path.split("/")[1:]
+            investigation_route = investigation_path[:2] == ["api", "investigations"] and len(investigation_path) <= 3
+            if path != "/api/jobs" and not investigation_route:
                 return self._json(404, {"error": "not found"})
             if self.headers.get_content_type() != "application/json":
                 return self._json(415, {"error": "application/json required"})
@@ -352,9 +394,25 @@ def make_handler(manager: JobManager):
                 return self._json(413, {"error": "request body must be 1..65536 bytes"})
             try:
                 payload = json.loads(self.rfile.read(length))
+                if investigation_route:
+                    if not isinstance(payload, dict):
+                        raise ValueError("expected an object")
+                    if len(investigation_path) == 3:
+                        return self._json(200, manager.investigations.update(investigation_path[2], payload, _now()))
+                    if not isinstance(payload.get("job_id"), str):
+                        raise ValueError("job_id must be a string")
+                    job = manager.get(payload["job_id"])
+                    if job["command"] != "analyze" or job["status"] != "completed" or not isinstance(
+                        (job["output"] or {}).get("query") if isinstance(job["output"], dict) else None, list
+                    ):
+                        raise ValueError("only a completed analysis can start an investigation")
+                    return self._json(201, manager.investigations.create(job))
                 if not isinstance(payload, dict) or not isinstance(payload.get("command"), str):
                     raise ValueError("body must contain command and args")
-                job = manager.start(payload["command"], payload.get("args", []))
+                job = manager.start(
+                    payload["command"], payload.get("args", []),
+                    investigation_id=payload.get("investigation_id"), parent_run_id=payload.get("parent_run_id"),
+                )
                 return self._json(202, job)
             except json.JSONDecodeError:
                 return self._json(400, {"error": "invalid JSON"})
@@ -362,6 +420,10 @@ def make_handler(manager: JobManager):
                 return self._json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 return self._json(409, {"error": str(exc)})
+            except KeyError:
+                return self._json(404, {"error": "job, investigation or parent run not found"})
+            except (OSError, sqlite3.Error) as exc:
+                return self._json(500, {"error": f"Investigation storage: {exc}"})
 
         def do_DELETE(self) -> None:
             if not self._allowed():

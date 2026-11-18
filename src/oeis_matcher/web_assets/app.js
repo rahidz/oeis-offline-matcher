@@ -13,12 +13,14 @@
   const commandViews = {
     analyze: "analyze", search: "search", match: "match", tsearch: "transform", combo: "combo",
     status: "database", sync: "database", "build-index": "database", "optimize-db": "database",
-    bfetch: "bfiles", bindex: "bfiles", bsearch: "bfiles", selfcheck: "selfcheck"
+    "affine-index": "database", affine: "affine", opportunities: "opportunities",
+    bfetch: "bfiles", bindex: "bfiles", bsearch: "bfiles", bwindow: "bfiles", selfcheck: "selfcheck"
   };
+  const sequenceMinimum = { match: 3, tsearch: 3, combo: 3, analyze: 3, affine: 5, bwindow: 1 };
   const sectionDefinitions = [
-    ["ranked_explanations", "Top ranked explanations", "explanation"],
     ["matches", "Matches", "match"],
     ["exact_matches", "Direct matches", "exact"],
+    ["affine_matches", "Exact affine matches", "affine"],
     ["transform_matches", "Transform matches", "transform"],
     ["similarity", "Similarity candidates", "similarity"],
     ["combinations", "Linear pairs", "combo"],
@@ -28,7 +30,10 @@
     ["convolution_combinations", "Convolution decompositions", "convolution"],
     ["results", "Trial results", "trial"]
   ];
-  const state = { activeJob: null, activeForm: null, pollTimer: null, progressTimer: null, lastOutput: null, lastJob: null };
+  const state = {
+    activeJob: null, activeForm: null, pollTimer: null, progressTimer: null, lastOutput: null, lastJob: null,
+    investigation: null, investigationRun: null, investigationParent: null,
+  };
 
   $$("#analyze-expert-controls label[data-help]").forEach(label => {
     const control = $("input, textarea, select", label);
@@ -65,7 +70,12 @@
     $$(".view").forEach(element => element.classList.toggle("active", element === view));
     $$(".sidebar nav .nav-link").forEach(button => button.classList.toggle("active", button.dataset.view === name));
     $("#view-title").textContent = view.dataset.title || name;
-    window.history.replaceState(null, "", `#${name}`);
+    const investigationId = name === "investigations" ? state.investigation?.id : null;
+    window.history.replaceState(null, "", `#${name}${investigationId ? "/" + investigationId : ""}`);
+    if (name === "investigations") {
+      $("#results").hidden = true;
+      loadInvestigations().catch(error => toast(error.message, "error"));
+    }
     if (focus) window.setTimeout(() => $("textarea, input", view)?.focus(), 0);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -120,7 +130,8 @@
 
   function validateSearchInput(form) {
     const command = form.dataset.command;
-    if (!["match", "tsearch", "combo", "analyze"].includes(command)) return true;
+    const minimum = sequenceMinimum[command];
+    if (!minimum) return true;
     if (command === "analyze") {
       const checkpoint = $('[data-flag="--checkpoint"]', form);
       checkpoint.setCustomValidity("");
@@ -135,11 +146,12 @@
     input.setCustomValidity("");
     if (isFieldedMatch(command, text)) return true;
     const tokens = text.split(/[\s,]+/).filter(Boolean);
-    const invalid = tokens.filter(token => !/^[+-]?\d+$/.test(token) && token !== "?" && token !== "*");
+    const exactOnly = command === "affine" || command === "bwindow";
+    const invalid = tokens.filter(token => !/^[+-]?\d+$/.test(token) && (exactOnly || (token !== "?" && token !== "*")));
     const wildcards = tokens.filter(token => token === "?" || token === "*").length;
     let message = "";
-    if (invalid.length) message = `Invalid term${invalid.length === 1 ? "" : "s"}: ${invalid.slice(0, 3).join(", ")}. Use integers, ? or *.`;
-    else if (tokens.length < 3) message = "Enter at least 3 sequence terms.";
+    if (invalid.length) message = `Invalid term${invalid.length === 1 ? "" : "s"}: ${invalid.slice(0, 3).join(", ")}. Use ${exactOnly ? "integers" : "integers, ? or *"}.`;
+    else if (tokens.length < minimum) message = `Enter at least ${minimum} sequence term${minimum === 1 ? "" : "s"}.`;
     else if (wildcards > 3) message = "Use at most 3 unknown terms.";
     else if (wildcards / tokens.length > 0.5) message = "Unknown terms cannot be more than half of the sequence.";
     if (!message) return true;
@@ -172,19 +184,17 @@
   }
 
   async function startJob(form, argsOverride = null) {
-    if (state.activeJob) return toast("Another local job is already running.", "error");
     if (!validateSearchInput(form) || !form.reportValidity()) return;
-    const command = form.dataset.command;
-    const args = argsOverride || buildArgs(form);
+    return submitJob(form, form.dataset.command, argsOverride || buildArgs(form));
+  }
+
+  async function submitJob(form, command, args, attachment = {}) {
+    if (state.activeJob || state.activeForm) return toast("Another local job is already running.", "error");
     state.activeForm = form;
     setFormRunning(form, true);
     $("#results").hidden = true;
     try {
-      const job = await request("/api/jobs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command, args })
-      });
+      const job = await post("/api/jobs", { command, args, ...attachment });
       state.activeJob = job.id;
       showProgress(job);
       pollJob(job.id);
@@ -215,16 +225,22 @@
   }
 
   function finishJob(job) {
-    if (state.lastJob?.id === job.id && !state.activeJob) return;
+    if (state.finishedJobId === job.id) return;
+    state.finishedJobId = job.id;
     clearTimeout(state.pollTimer);
     clearInterval(state.progressTimer);
     window.setTimeout(() => { $("#job-panel").hidden = true; }, 350);
     setFormRunning(state.activeForm, false);
     state.activeForm = null;
     state.activeJob = null;
-    state.lastJob = job;
-    state.lastOutput = job.output;
-    renderJob(job);
+    if (job.investigation_id && !job.investigation_save_error && $("#view-investigations").classList.contains("active")) {
+      if (!state.investigation || state.investigation.id === job.investigation_id) {
+        openInvestigation(job.investigation_id, job.id).catch(error => toast(error.message, "error"));
+      }
+    } else {
+      showJobResult(job);
+      if (job.investigation_save_error) toast(`Run not saved: ${job.investigation_save_error}`, "error");
+    }
     addHistory(job);
     if (job.status === "completed") toast(`${job.command} completed.`);
     else if (job.status === "cancelled") toast(`${job.command} was cancelled.`, "error");
@@ -233,7 +249,7 @@
       const message = typeof reported === "string" ? reported : reported?.message;
       toast(message || job.stderr?.trim() || `${job.command} failed.`, "error");
     }
-    if (["status", "sync", "build-index", "optimize-db"].includes(job.command)) loadStatus();
+    if (["status", "sync", "build-index", "optimize-db", "affine-index"].includes(job.command)) loadStatus();
   }
 
   function displayValue(value) {
@@ -261,7 +277,7 @@
 
   function familyName(row, fallback) {
     const raw = row.family || (row.transform || row.transform_desc ? "transform" : fallback);
-    return String(raw || "result").replaceAll("_", " ");
+    return String(raw || "result").replace(/[_-]/g, " ");
   }
 
   function appendDetails(parent, values) {
@@ -277,6 +293,25 @@
     });
     details.append(body);
     parent.append(details);
+  }
+
+  function evidenceSummary(row) {
+    const evidence = row.evidence;
+    const validation = row.validation || evidence;
+    const parts = [];
+    if (evidence?.checked_terms != null) {
+      const transformed = evidence.comparison_space === "transformed_query";
+      parts.push(`${evidence.checked_terms} of ${evidence.query_terms} supplied terms ${transformed ? "constrained" : "checked"}`);
+      parts.push(transformed ? `${evidence.agreement} over ${evidence.compared_terms} transformed terms` : evidence.agreement);
+      if (evidence.query_start > 0) parts.push(`from input position ${evidence.query_start + 1}`);
+      if (evidence.first_disagreement != null) parts.push(`first disagreement at input position ${evidence.first_disagreement + 1}`);
+    }
+    if (validation?.holdout_terms > 0) {
+      const passed = validation.holdout_passed ?? validation.holdout_matched;
+      const fit = validation.fit_terms != null ? `fit using ${validation.fit_terms} terms; ` : "";
+      parts.push(`${fit}${passed}/${validation.holdout_terms} held-out predictions passed`);
+    }
+    return parts.join(" · ");
   }
 
   function makeResultCard(row, index, fallbackFamily) {
@@ -316,7 +351,7 @@
       });
       if (names.length) title.append(document.createTextNode(` — ${names.join(" + ")}`));
     } else {
-      title.textContent = row.kind || row.title || row.name || row.expression || row.status || "Result";
+      title.textContent = row.title || row.kind || row.name || row.expression || row.status || "Result";
     }
     main.append(title);
     if (isSearch && row.evidence) {
@@ -338,6 +373,15 @@
       main.append(components);
     }
 
+    const evidence = evidenceSummary(row);
+    if (evidence) main.append(node("p", "result-evidence", evidence));
+    if (row.reason) main.append(node("p", "result-evidence", row.reason));
+    if (row.related_id) {
+      const related = node("p", "search-evidence", "Related: ");
+      appendId(related, row.related_id);
+      if (row.related_name) related.append(document.createTextNode(` — ${row.related_name}`));
+      main.append(related);
+    }
     const expression = row.explanation || row.expression || row.symbolic || row.transform || row.transform_desc || row.evidence?.structure?.quasipolynomial?.formula;
     if (expression && expression !== title.textContent) main.append(node("p", "expression", expression));
     if (row.symbolic && row.symbolic !== expression) main.append(node("p", "formula", row.symbolic));
@@ -345,9 +389,13 @@
     if (row.match_type) meta.push(`${row.match_type}${row.offset !== undefined ? ` @ ${row.offset}` : ""}`);
     if (row.length !== undefined) meta.push(`length ${displayValue(row.length)}`);
     if (row.scale !== undefined) meta.push(`scale ${displayValue(row.scale)}`);
+    if (row.intercept !== undefined) meta.push(`intercept ${displayValue(row.intercept)}`);
+    if (row.shift !== undefined) meta.push(`shift ${displayValue(row.shift)}`);
     if (row.offset !== undefined && !row.match_type) meta.push(`offset ${displayValue(row.offset)}`);
     if (row.mse !== undefined) meta.push(`MSE ${displayValue(row.mse)}`);
-    if (row.n !== undefined) meta.push(`n = ${displayValue(row.n)}`);
+    if (row.end_n !== undefined) meta.push(`b-file n = ${displayValue(row.start_index)}…${displayValue(row.end_n)}`);
+    else if (row.n !== undefined) meta.push(`n = ${displayValue(row.n)}`);
+    else if (row.start_index !== undefined) meta.push(`fits from n = ${displayValue(row.start_index)}`);
     if (row.status) meta.push(String(row.status));
     if (row.bytes !== undefined) meta.push(formatBytes(row.bytes));
     if (row.line !== undefined) meta.push(`line ${displayValue(row.line)}`);
@@ -371,10 +419,23 @@
       const preview = isSearch ? terms.slice(0, 12) : terms;
       main.append(node("div", "terms", `${preview.map(String).join(", ")}${preview.length < terms.length ? ", …" : ""}`));
     }
+    if (row.seeds?.length) main.append(node("p", "search-evidence", `Initial terms: ${row.seeds.join(", ")}`));
+    if (row.predictions?.length) main.append(node("div", "terms", `Predicted from a(${row.prediction_start}): ${row.predictions.join(", ")}`));
+    if (row.next_terms?.length) main.append(node("div", "terms", `Following terms: ${row.next_terms.join(", ")}`));
+    if (row.prediction_groups) {
+      const list = node("ul", "prediction-groups");
+      row.prediction_groups.forEach(([value, labels]) => {
+        const group = node("li");
+        group.append(node("strong", "", value), document.createTextNode(` — ${labels.join("; ")}`));
+        list.append(group);
+      });
+      main.append(list);
+    }
     appendDetails(main, {
       formula: isSearch ? row.formula : null,
       full_terms: isSearch && terms?.length > 12 ? terms : null,
-      ranking_evidence: row.evidence,
+      evidence: row.evidence,
+      validation: row.validation,
       source_terms: row.transformed_terms && row.terms ? row.terms : null,
       component_transforms: row.component_transforms,
       component_terms: row.component_terms,
@@ -398,7 +459,7 @@
     const copy = node("button", "", "⎘");
     copy.type = "button";
     copy.title = "Copy this result";
-    copy.dataset.copyText = expression || ids.join(", ") || JSON.stringify(row);
+    copy.dataset.copyText = expression || row.formula || ids.join(", ") || JSON.stringify(row);
     actions.append(copy);
     card.append(actions);
     return card;
@@ -409,11 +470,47 @@
     if (!output || typeof output !== "object") return [];
     const command = state.lastJob?.command;
     if (command === "search") return output.results?.length ? [["Ranked sequences", output.results, "search"]] : [];
+    if (command === "opportunities") return output.results?.length
+      ? [["Research leads", output.results.map(row => ({ ...row, family: row.kind })), "opportunity"]]
+      : [];
     const sections = [];
-    if (command === "analyze" && output.quasipolynomial) {
-      const { period, index_origin, formula } = output.quasipolynomial;
-      sections.push(["Sequence formulas", [{ title: "Quasipolynomial fit", period, index_origin, expression: formula }], "formula"]);
+    const recommendation = output.next_term?.recommendations?.[0];
+    if (recommendation) {
+      const labels = new Map(output.next_term.hypotheses.map(({ id, label }) => [id, label]));
+      const { index, cost, separated_pairs, groups, unavailable } = recommendation;
+      sections.push(["Distinguishing term", [{
+        title: `Compute a(${index}) next`,
+        status: `Cost ${displayValue(cost)} · ${displayValue(separated_pairs)} explanation pairs separated`,
+        prediction_groups: [
+          ...groups.map(({ value, hypotheses }) => [value, hypotheses.map(id => labels.get(id))]),
+          ...(unavailable.length ? [["Unavailable", unavailable.map(id => labels.get(id))]] : [])
+        ]
+      }], "prediction"]);
     }
+    if (output.formulas?.length) {
+      sections.push(["Discovered formulas", output.formulas.map(({ formula, ...row }) => ({ ...row, title: formula, expression: formula })), "formula"]);
+    }
+    if (command === "analyze" && output.quasipolynomial &&
+      !output.formulas?.some(row => row.formula === output.quasipolynomial.formula)) {
+      const { period, index_origin, formula } = output.quasipolynomial;
+      sections.push(["Full-input formula", [{ title: "Quasipolynomial fit", period, index_origin, expression: formula }], "formula"]);
+    }
+    const preferred = output.ranked_explanations?.length
+      ? ["Top ranked explanations", output.ranked_explanations]
+      : (output.combined_combinations?.length ? ["Combined shortlist", output.combined_combinations] : null);
+    if (preferred) sections.push([...preferred, "explanation"]);
+    if (output.bfile_extensions?.length) {
+      const rows = output.bfile_extensions.map(row => {
+        const disagreement = row.first_disagreement;
+        const status = [
+          `${row.matched_positions} of ${row.checked_positions} terms agree (previously checked: ${row.prior_positions})`,
+          disagreement && `Input position ${disagreement.query_index + 1}: expected ${disagreement.expected}, got ${disagreement.observed}`
+        ].filter(Boolean).join(" · ");
+        return { ...row, status, details: { sources: row.sources, query_start: row.query_start } };
+      });
+      sections.push(["B-file validations", rows, "bfile"]);
+    }
+    const windows = command === "bwindow" ? output : output.bfile_windows;
     const summaries = [];
     if (command === "status" && output.refresh) {
       const refresh = output.refresh;
@@ -424,25 +521,27 @@
       summaries.push({ title, ok: refresh.ok ?? !refresh.attempted, status, error: refresh.error, details: refresh });
     }
     if (command === "bsearch") summaries.push({ title: `Lookup for ${output.value}`, status: `${displayValue(output.total)} sequences`, cached: output.cached, scan_seconds: output.scan_seconds, details: { truncated: output.truncated, ranking: output.ranking, semantics: output.semantics, generation: output.generation } });
+    if (windows?.anchor) summaries.push({
+      title: "B-file window search", status: `${displayValue(windows.total)} occurrences`,
+      scan_seconds: windows.scan_seconds, details: { anchor: windows.anchor, shown: windows.matches.length }
+    });
+    if (command === "affine-index" && output.signatures != null) summaries.push({
+      title: "Affine index built", status: `${displayValue(output.signatures)} signatures`, details: output
+    });
     if (command === "bfetch") summaries.push({ title: "B-file fetch", status: `${output.downloaded || 0} downloaded · ${output.skipped || 0} skipped · ${output.failed || 0} failed`, details: { dest_root: output.dest_root } });
     if (command === "bindex") summaries.push({ title: "B-file manifest", status: `${output.manifest_rows || 0} canonical files`, details: output });
     if (command === "optimize-db") summaries.push({ title: "Database optimization", status: (output.created || []).length ? `${output.created.length} indexes created` : "Already optimized", details: output });
     if (output.regressions?.summary) summaries.push({ title: "Regression suite", ok: !output.regressions.summary.fails, status: `${output.regressions.summary.passes}/${output.regressions.summary.cases} passed`, details: output.regressions.summary });
     if (output.random_trials?.summary) summaries.push({ title: "Random trials", ok: !output.random_trials.summary.fails, status: `${output.random_trials.summary.passes}/${output.random_trials.summary.trials} passed`, details: output.random_trials.summary });
     if (summaries.length) sections.push(["Run summary", summaries, "summary"]);
+    if (windows?.matches?.length) sections.push(["B-file window matches", windows.matches, "bfile"]);
 
-    const preferred = output.ranked_explanations?.length
-      ? ["Top ranked explanations", output.ranked_explanations]
-      : (output.combined_combinations?.length ? ["Combined shortlist", output.combined_combinations] : null);
     const signature = row => row?.expression && row?.ids
       ? `combo:${row.expression}:${row.ids.join(",")}`
-      : `match:${row?.id || ""}:${row?.transform || row?.transform_desc || ""}:${row?.match_type || ""}`;
-    const seen = new Set();
-    if (preferred) {
-      preferred[1].forEach(row => seen.add(signature(row)));
-      sections.push([preferred[0], preferred[1], "explanation"]);
-    }
-    sectionDefinitions.filter(([key]) => key !== "ranked_explanations").forEach(([key, title, family]) => {
+      : `match:${row?.id || ""}:${row?.expression || row?.transform || row?.transform_desc || ""}:${row?.match_type || ""}:${row?.offset ?? ""}`;
+    const seen = new Set(preferred?.[1].map(signature));
+    sectionDefinitions.forEach(([key, title, family]) => {
+      if (key === "matches" && command === "bwindow") return;
       if (!output[key]?.length) return;
       const rows = output[key].filter(row => !seen.has(signature(row)));
       if (!rows.length) return;
@@ -473,6 +572,15 @@
     renderSummary(sections);
     const diagnostics = output && typeof output === "object" ? output.diagnostics || {} : {};
     const exhausted = Boolean(diagnostics.timed_out || diagnostics.time_budget_exhausted);
+    const predictionStatus = {
+      agreement: "No disagreements among available predictions within the horizon.",
+      insufficient_predictions: "Fewer than two explanations predict the same unknown position.",
+      none_affordable: "The explanations disagree only at positions above the maximum term cost.",
+      wildcard_query: "Replace unknown input terms to compare future predictions.",
+      time_budget_exhausted: "Time limit reached before a distinguishing term was found."
+    }[output?.next_term?.status];
+    if (predictionStatus) container.append(node("p", "search-evidence", predictionStatus));
+    if (output?.bfile_windows?.complete === false) container.append(node("p", "warning-item", `B-file windows: ${output.bfile_windows.reason}`));
     if (state.lastJob?.command === "search" && output && typeof output === "object") {
       if (diagnostics.hint) container.append(node("p", "warning-item", diagnostics.hint));
       if (diagnostics.enriched_metadata === false) container.append(node("p", "warning-item", "Rich metadata is not indexed. Run oeis search-index --oeisdata data/raw/oeisdata to include comments, references, and cross-reference evidence."));
@@ -506,7 +614,7 @@
     if (!sections.length && state.lastJob?.command !== "search") {
       const empty = node("div", "empty-output");
       const text = typeof output === "string" ? output.trim() : "";
-      const boundedSearch = ["match", "tsearch", "combo", "analyze"].includes(state.lastJob?.command);
+      const boundedSearch = state.lastJob?.command in sequenceMinimum || state.lastJob?.command === "opportunities";
       empty.append(node("strong", "", text ? "Command output" : exhausted ? "Search stopped at its time limit" : boundedSearch ? "No explanation surfaced in this run" : "Command output"));
       if (text) empty.append(node("pre", "", text));
       else if (output && typeof output === "object") {
@@ -556,6 +664,8 @@
     panel.hidden = false;
     const exhausted = Boolean(job.output?.diagnostics?.timed_out || job.output?.diagnostics?.time_budget_exhausted);
     $("#results-title").textContent = job.status === "completed" ? `${job.command}${exhausted ? " partial" : ""} results` : `${job.command} ${job.status}`;
+    $("#save-investigation").hidden = !(job.command === "analyze" && job.status === "completed" &&
+      Array.isArray(job.output?.query) && (!job.investigation_id || job.investigation_save_error));
     renderCards(job.output);
     renderDiagnostics(job);
     const raw = typeof job.output === "string" ? job.output : JSON.stringify(job.output, null, 2);
@@ -564,6 +674,12 @@
     $("#download-json").textContent = job.output_type === "json" ? "Download JSON" : "Download text";
     showTab("cards");
     panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function showJobResult(job) {
+    state.lastJob = job;
+    state.lastOutput = job.output;
+    renderJob(job);
   }
 
   function showTab(name) {
@@ -588,8 +704,10 @@
   }
 
   function addHistory(job) {
-    const query = (job.args || []).find(value => !value.startsWith("--")) || job.command;
-    const item = { command: job.command, query: String(query).slice(0, 180), at: job.finished_at || new Date().toISOString() };
+    const args = job.args || [];
+    const positional = args.indexOf("--");
+    const query = (positional >= 0 ? args[positional + 1] : args.find(value => !value.startsWith("--"))) || job.command;
+    const item = { command: job.command, query, at: job.finished_at || new Date().toISOString() };
     const items = [item, ...loadHistory().filter(old => old.command !== item.command || old.query !== item.query)];
     saveHistory(items);
     renderHistory();
@@ -610,6 +728,178 @@
       button.dataset.query = item.query;
       button.append(node("strong", "", item.query), node("small", "", `${item.command} · ${new Date(item.at).toLocaleString()}`));
       container.append(button);
+    });
+  }
+
+  const investigationsPath = "/api/investigations";
+  const investigationPath = id => `${investigationsPath}/${encodeURIComponent(id)}`;
+  const post = (path, data) => request(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  });
+
+  async function loadInvestigations() {
+    const cases = await request(investigationsPath);
+    const list = $("#investigation-list");
+    list.replaceChildren(new Option("Choose an investigation", ""));
+    cases.forEach(item => list.add(new Option(item.title, item.id)));
+    list.value = state.investigation?.id || "";
+    $("#investigation-empty").hidden = cases.length > 0;
+  }
+
+  async function openInvestigation(id, runId = null) {
+    state.investigationOpening = id;
+    const record = await request(investigationPath(id));
+    if (state.investigationOpening !== id) return;
+    const retained = state.investigation?.id === id;
+    state.investigation = record;
+    if (!retained) {
+      $("#investigation-title").value = record.title;
+      $("#investigation-note").value = record.notes;
+    }
+    $("#investigation-list").value = id;
+    $("#investigation-detail").hidden = false;
+    const picker = $("#investigation-run");
+    picker.replaceChildren(...record.runs.map(run => new Option(
+      `${run.term_count ? `${run.term_count} terms` : run.status} · ${new Date(run.finished_at).toLocaleString()}`, run.id
+    )));
+    if ($("#view-investigations").classList.contains("active")) {
+      window.history.replaceState(null, "", `#investigations/${encodeURIComponent(id)}`);
+    }
+    picker.value = runId || record.runs[0].id;
+    await selectInvestigationRun(picker.value);
+  }
+
+  async function selectInvestigationRun(id) {
+    const investigation = state.investigation;
+    const run = investigation.runs.find(item => item.id === id);
+    state.investigationRun = null;
+    state.investigationParent = null;
+    const path = `${investigationPath(investigation.id)}/runs`;
+    const [job, parent] = await Promise.all([
+      request(`${path}/${encodeURIComponent(id)}`),
+      run.parent_id ? request(`${path}/${encodeURIComponent(run.parent_id)}`) : null,
+    ]);
+    if (state.investigation?.id !== investigation.id || $("#investigation-run").value !== id) return;
+    state.investigationRun = job;
+    state.investigationParent = parent;
+    $("#results").hidden = true;
+    const query = job.output?.query;
+    $("#investigation-terms").textContent = query?.map(term => term ?? "?").join(", ") || "No query returned.";
+    $("#investigation-context").textContent = JSON.stringify({
+      arguments: job.effective_args, ...job.output?.diagnostics?.run_context,
+    }, null, 2);
+    $("#investigation-extend").hidden = !Array.isArray(query);
+    const input = $("#investigation-new-terms");
+    input.value = "";
+    input.setCustomValidity("");
+    renderInvestigationEvidence();
+  }
+
+  function appendedTerms() {
+    const tokens = $("#investigation-new-terms").value.trim().split(/[\s,]+/).filter(Boolean);
+    if (tokens.some(token => !/^[+-]?\d+$/.test(token))) return null;
+    return tokens.map(token => BigInt(token).toString());
+  }
+
+  function exclusionButton(key, label) {
+    const button = node("button", "quiet-button", label === null ? "Reinstate" : "Rule out");
+    button.type = "button";
+    button.dataset.ruleKey = key;
+    if (label !== null) button.dataset.ruleLabel = label;
+    return button;
+  }
+
+  function renderCandidateEvidence(container, job, newTerms) {
+    const forecast = job?.output?.next_term;
+    const candidates = forecast?.hypotheses || [];
+    container.replaceChildren();
+    if (!candidates.length) {
+      container.append(node("p", "search-evidence", "No candidate continuations were saved for this run."));
+      return;
+    }
+    const ruledOut = state.investigation.ruled_out;
+    candidates.forEach(candidate => {
+      const predictions = candidate.predictions || [];
+      const key = candidate.key || `${candidate.family}:${candidate.label}`;
+      const ruled = Object.hasOwn(ruledOut, key);
+      let detail = predictions.length ? `${predictions.length} predicted terms` : "No prediction available";
+      let tone = "";
+      if (newTerms?.length) {
+        let checked = 0;
+        const mismatch = newTerms.findIndex((term, index) => {
+          if (predictions[index] === null || predictions[index] === undefined || term === null) return false;
+          checked++;
+          return term !== String(predictions[index]);
+        });
+        if (mismatch !== -1) {
+          const index = BigInt(forecast.first_index) + BigInt(mismatch);
+          detail = `Contradicted at a(${index}): predicted ${predictions[mismatch]}, supplied ${newTerms[mismatch]}`;
+          tone = "bad";
+        } else if (checked === newTerms.length) {
+          detail = `Survives · ${checked}/${newTerms.length} checked`;
+          tone = "pass";
+        } else {
+          detail = `Inconclusive · ${checked}/${newTerms.length} checked`;
+        }
+      }
+      const row = node("div", "investigation-candidate");
+      const evidence = node("div");
+      evidence.append(
+        node("strong", "", candidate.label),
+        node("small", tone, ruled ? `Ruled out · ${detail}` : detail),
+      );
+      row.append(evidence, exclusionButton(key, ruled ? null : candidate.label));
+      container.append(row);
+    });
+  }
+
+  function renderInvestigationEvidence() {
+    const job = state.investigationRun;
+    if (!job) return;
+    renderCandidateEvidence($("#investigation-candidates"), job, appendedTerms());
+    const previous = state.investigationParent;
+    const prefix = previous?.output?.query;
+    const query = job.output?.query;
+    const extension = prefix && query?.length > prefix.length &&
+      prefix.every((term, index) => String(term) === String(query[index]));
+    $("#investigation-comparison").hidden = !extension;
+    if (extension) {
+      renderCandidateEvidence($("#investigation-previous"), previous, query.slice(prefix.length).map(term => term === null ? null : String(term)));
+    }
+    const ruled = $("#investigation-ruled");
+    ruled.replaceChildren(...Object.entries(state.investigation.ruled_out).map(([key, label]) => {
+      const row = node("div", "investigation-candidate");
+      row.append(node("span", "", label), exclusionButton(key, null));
+      return row;
+    }));
+  }
+
+  async function updateInvestigation(changes) {
+    const id = state.investigation.id;
+    const record = await post(investigationPath(id), changes);
+    if (state.investigation?.id === id) {
+      state.investigation = record;
+      renderInvestigationEvidence();
+    }
+    if (changes.title !== undefined) await loadInvestigations();
+  }
+
+  function extendInvestigation(form) {
+    const prior = state.investigationRun;
+    const terms = appendedTerms();
+    const input = $("#investigation-new-terms");
+    input.setCustomValidity(terms?.length ? "" : "Enter additional integer terms.");
+    if (!prior || !form.reportValidity()) return;
+    const separator = prior.args.indexOf("--");
+    const sequence = prior.output.diagnostics?.run_context?.sequence_text;
+    const args = separator === -1 ? prior.args.filter(arg => arg !== sequence) : prior.args.slice(0, separator);
+    // The original checkpoint belongs to the shorter query.
+    const options = args.filter((arg, index) => !["--resume", "--checkpoint"].includes(arg) &&
+      !arg.startsWith("--checkpoint=") && args[index - 1] !== "--checkpoint");
+    const original = sequence ?? prior.output.query.map(term => term ?? "?").join(",");
+    const query = [original, ...terms].join(",");
+    submitJob(form, "analyze", [...options, "--", query], {
+      investigation_id: state.investigation.id, parent_run_id: prior.id,
     });
   }
 
@@ -693,8 +983,12 @@
   }
 
   $$(".nav-link[data-view]").forEach(button => button.addEventListener("click", () => switchView(button.dataset.view)));
+  $$("[data-view-link]").forEach(link => link.addEventListener("click", event => {
+    event.preventDefault();
+    switchView(link.dataset.viewLink);
+  }));
   $$("form[data-command]").forEach(form => form.addEventListener("submit", event => { event.preventDefault(); startJob(form); }));
-  $$('.sequence-field textarea').forEach(textarea => {
+  $$('textarea[data-positional]').forEach(textarea => {
     textarea.addEventListener("input", () => { textarea.setCustomValidity(""); updateTermCount(textarea); });
     updateTermCount(textarea);
   });
@@ -707,12 +1001,14 @@
   $$("[data-sample]").forEach(button => button.addEventListener("click", () => {
     const textarea = $("textarea", button.closest("form"));
     textarea.value = button.dataset.sample;
+    textarea.setCustomValidity("");
     updateTermCount(textarea);
     textarea.focus();
   }));
   $$(".clear-button").forEach(button => button.addEventListener("click", () => {
     const input = document.getElementById(button.dataset.target);
     input.value = "";
+    input.setCustomValidity("");
     updateTermCount(input);
     input.focus();
   }));
@@ -720,6 +1016,7 @@
     try {
       const input = document.getElementById(button.dataset.target);
       input.value = await navigator.clipboard.readText();
+      input.setCustomValidity("");
       updateTermCount(input);
       input.focus();
     } catch { toast("Clipboard access was unavailable.", "error"); }
@@ -763,6 +1060,63 @@
     URL.revokeObjectURL(url);
   });
   $("#refresh-status").addEventListener("click", loadStatus);
+  $("#save-investigation").addEventListener("click", async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const record = await post(investigationsPath, { job_id: state.lastJob.id });
+      switchView("investigations");
+      await openInvestigation(record.id);
+    } catch (error) { toast(error.message, "error"); }
+    finally { button.disabled = false; }
+  });
+  $("#investigation-list").addEventListener("change", event => {
+    const id = event.target.value;
+    if (id) {
+      openInvestigation(id).catch(error => toast(error.message, "error"));
+    } else {
+      state.investigationOpening = state.investigation = state.investigationRun = null;
+      $("#investigation-detail").hidden = $("#results").hidden = true;
+      window.history.replaceState(null, "", "#investigations");
+    }
+  });
+  $("#investigation-run").addEventListener("change", event => {
+    selectInvestigationRun(event.target.value).catch(error => toast(error.message, "error"));
+  });
+  $("#investigation-results").addEventListener("click", () => {
+    if (state.investigationRun) showJobResult(state.investigationRun);
+  });
+  $("#investigation-notes").addEventListener("submit", async event => {
+    event.preventDefault();
+    try {
+      await updateInvestigation({ title: $("#investigation-title").value, notes: $("#investigation-note").value });
+      toast("Notes saved.");
+    } catch (error) { toast(error.message, "error"); }
+  });
+  $("#investigation-new-terms").addEventListener("input", event => {
+    event.target.setCustomValidity("");
+    renderCandidateEvidence($("#investigation-candidates"), state.investigationRun, appendedTerms());
+  });
+  $("#investigation-extend").addEventListener("submit", event => {
+    event.preventDefault();
+    extendInvestigation(event.currentTarget);
+  });
+  $("#investigation-detail").addEventListener("click", event => {
+    const button = event.target.closest("[data-rule-key]");
+    if (!button) return;
+    updateInvestigation({ exclusion: { key: button.dataset.ruleKey, label: button.dataset.ruleLabel ?? null } })
+      .catch(error => toast(error.message, "error"));
+  });
+  $("#investigation-exclude").addEventListener("submit", async event => {
+    event.preventDefault();
+    const input = $("#investigation-other");
+    const label = input.value.trim();
+    if (!label) return;
+    try {
+      await updateInvestigation({ exclusion: { key: `manual:${label}`, label } });
+      input.value = "";
+    } catch (error) { toast(error.message, "error"); }
+  });
   $("#clear-history").addEventListener("click", () => { saveHistory([]); renderHistory(); });
   $("#history-list").addEventListener("click", event => {
     const button = event.target.closest(".history-item");
@@ -770,9 +1124,10 @@
     const viewName = commandViews[button.dataset.command] || "analyze";
     switchView(viewName);
     const view = $(`#view-${viewName}`);
-    const input = $("[data-positional]", view);
+    const input = $(`form[data-command="${button.dataset.command}"] [data-positional]`, view);
     if (input && button.dataset.query !== button.dataset.command) {
       input.value = button.dataset.query;
+      input.setCustomValidity("");
       if (input.matches("textarea")) updateTermCount(input);
       input.focus();
     }
@@ -802,8 +1157,11 @@
     }
   });
 
-  const initialView = location.hash.slice(1);
-  if ($(`#view-${initialView}`)) switchView(initialView);
+  const [initialView, investigationId] = location.hash.slice(1).split("/");
+  if (document.getElementById(`view-${initialView}`)) switchView(initialView);
+  if (initialView === "investigations" && investigationId) {
+    openInvestigation(investigationId).catch(error => toast(error.message, "error"));
+  }
   renderHistory();
   loadStatus();
   resumeActiveJob();
