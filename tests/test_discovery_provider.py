@@ -71,3 +71,16 @@ def test_candidate_bucket_discovery_injects_provenance(tmp_path: Path):
     assert "A930001" in {r.id for r in bucket.records}
     reasons = bucket.provenance.get("A930001") or []
     assert any(r.startswith("sympy:recurrence") for r in reasons), reasons
+
+
+def test_closed_form_probe_uses_sympys_one_based_input_symbol(tmp_path: Path):
+    terms = [n**3 + 2*n**2 + 1 for n in range(1, 15)]
+    stripped = tmp_path / "stripped.txt"
+    names = tmp_path / "names.txt"
+    stripped.write_text("A930004 " + ",".join(map(str, terms)) + "\n", encoding="utf-8")
+    names.write_text("A930004 Polynomial demo\n", encoding="utf-8")
+    db = tmp_path / "oeis.db"
+    build_index(stripped, names, None, db, max_terms=20)
+
+    result = discover_candidate_ids(terms[:8], db)
+    assert "sympy:closed_form" in result.provenance["A930004"]

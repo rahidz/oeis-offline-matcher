@@ -136,7 +136,7 @@ def discover_candidate_ids(
         sys.meta_path[:] = [
             finder for finder in meta_path if type(finder).__module__ != "_sagemath_editable_loader"
         ]
-        from sympy import Function, Symbol, Poly
+        from sympy import Function, Symbol
         from sympy.concrete.guess import find_simple_recurrence, guess
         from sympy.core.function import AppliedUndef
     except Exception as exc:
@@ -198,28 +198,26 @@ def discover_candidate_ids(
             pass
 
     if not _time_up():
+        i0 = Symbol("i0", integer=True)
         try:
-            formulas = guess(q, all=True, evaluate=True)
+            # This probe only uses polynomials. Pass the exact symbol to
+            # SymPy and evaluate it at 1 for the first supplied term.
+            formulas = guess(q, all=True, niter=1, variables=[i0])
         except Exception:
             formulas = []
-        i0 = Symbol("i0", integer=True)
         for expr in formulas or []:
             if _time_up():
                 break
-            try:
-                poly = Poly(expr, i0)
-            except Exception:
+            poly = expr.as_poly(i0)
+            if poly is None or poly.is_zero or poly.degree() > 6:
                 continue
-            if not poly.is_univariate:
+            values = [poly.eval(k) for k in range(1, max(12, len(q)) + 1)]
+            if any(not value.is_Integer for value in values):
                 continue
-            deg = int(poly.degree())
-            if deg < 0 or deg > 6:
+            gen_terms = [int(value) for value in values]
+            if gen_terms[:len(q)] != q:
                 continue
             formula_count += 1
-            try:
-                gen_terms = [int(expr.subs(i0, k)) for k in range(max(12, len(q)))]
-            except Exception:
-                continue
             probes += 1
             _add_ids(_probe_sequence_ids(gen_terms, db_path, limit=max(2, limit // 4)), "sympy:closed_form")
 
