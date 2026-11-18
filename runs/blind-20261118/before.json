@@ -1,0 +1,1366 @@
+{
+  "db": "data/processed/oeis.db",
+  "sequences": 401133,
+  "profile": {
+    "preset": "deep",
+    "transform_limit": 40,
+    "transform_args": {
+      "scale_values": [
+        -4,
+        -3,
+        -2,
+        -1,
+        2,
+        3,
+        4
+      ],
+      "beta_values": [
+        -1,
+        1
+      ],
+      "allow_alt_sign": true,
+      "allow_binomial": true,
+      "allow_inverse_binomial": true
+    },
+    "allow_subsequence": true,
+    "exact_max_time": 0.5,
+    "transform_max_time": 2.0,
+    "total_max_time": 12.0,
+    "combos": 10,
+    "triples": 5,
+    "modclass_limit": 5,
+    "pointwise_limit": 5,
+    "pointwise_ops": [
+      "mul",
+      "gcd",
+      "lcm"
+    ],
+    "convolution_limit": 5,
+    "convolution_ops": [
+      "cauchy",
+      "dirichlet"
+    ],
+    "combo_candidates": 60,
+    "combo_candidate_max_time": 1.0,
+    "combo_max_shift": 2,
+    "combo_max_time": 2.0,
+    "triple_max_time": 1.5,
+    "pointwise_max_time": 1.0,
+    "convolution_max_time": 1.0,
+    "modclass_max_time": 1.0,
+    "combo_expanded": true,
+    "combo_expanded_anchors": 300,
+    "combo_expanded_max_time": 2.0
+  },
+  "top": 5,
+  "holdout": 4,
+  "summary": {
+    "positives": 15,
+    "controls": 5,
+    "recovered": 1,
+    "predicted": 10,
+    "controls_with_wrong_prediction": 0,
+    "first_useful_count": 10,
+    "median_first_useful_s": 1.99322
+  },
+  "cases": [
+    {
+      "name": "sum-partitions",
+      "family": "transform",
+      "prefix": [
+        1,
+        2,
+        4,
+        7,
+        12,
+        19,
+        30,
+        45,
+        67,
+        97,
+        139,
+        195
+      ],
+      "withheld": [
+        272,
+        373,
+        508,
+        684
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 1,
+          "returned": 1
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 0.50084,
+      "first_useful_family": "exact",
+      "wall_s": 10.4177
+    },
+    {
+      "name": "diff-motzkin",
+      "family": "transform",
+      "prefix": [
+        0,
+        1,
+        2,
+        5,
+        12,
+        30,
+        76,
+        196,
+        512,
+        1353,
+        3610,
+        9713
+      ],
+      "withheld": [
+        26324,
+        71799,
+        196938,
+        542895
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 1,
+          "available": 3,
+          "returned": 3
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 1,
+          "returned": 1
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 0.50105,
+      "first_useful_family": "exact",
+      "wall_s": 8.7505
+    },
+    {
+      "name": "alternating-bell",
+      "family": "transform",
+      "prefix": [
+        1,
+        -1,
+        2,
+        -5,
+        15,
+        -52,
+        203,
+        -877,
+        4140,
+        -21147,
+        115975,
+        -678570
+      ],
+      "withheld": [
+        4213597,
+        -27644437,
+        190899322,
+        -1382958545
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 5,
+          "available": 5,
+          "returned": 5
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 1,
+          "returned": 1
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 0.50043,
+      "first_useful_family": "exact",
+      "wall_s": 7.7374
+    },
+    {
+      "name": "binomial-pell",
+      "family": "transform",
+      "prefix": [
+        0,
+        1,
+        4,
+        14,
+        48,
+        164,
+        560,
+        1912,
+        6528,
+        22288,
+        76096,
+        259808
+      ],
+      "withheld": [
+        887040,
+        3028544,
+        10340096,
+        35303296
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 3,
+          "returned": 5
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 1.47685,
+      "first_useful_family": "transform",
+      "wall_s": 9.9819
+    },
+    {
+      "name": "scaled-sum-primes",
+      "family": "transform",
+      "prefix": [
+        6,
+        15,
+        30,
+        51,
+        84,
+        123,
+        174,
+        231,
+        300,
+        387,
+        480,
+        591
+      ],
+      "withheld": [
+        714,
+        843,
+        984,
+        1143
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 5,
+          "returned": 5
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 4.94225,
+      "first_useful_family": "pointwise",
+      "wall_s": 8.0104
+    },
+    {
+      "name": "affine-fibonacci",
+      "family": "affine",
+      "prefix": [
+        11,
+        48,
+        48,
+        85,
+        122,
+        196,
+        307,
+        492,
+        788,
+        1269,
+        2046,
+        3304,
+        5339,
+        8632
+      ],
+      "withheld": [
+        13960,
+        22581,
+        36530,
+        59100
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 9.9625
+    },
+    {
+      "name": "rational-shift-binomial",
+      "family": "affine",
+      "prefix": [
+        -4,
+        2,
+        23,
+        98,
+        371,
+        1379,
+        5141,
+        19298,
+        72923,
+        277127,
+        1058141,
+        4056227,
+        15600893,
+        60174893
+      ],
+      "withheld": [
+        232676273,
+        901620578,
+        3500409323,
+        13612702943
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 4,
+          "returned": 4
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 7.92481,
+      "first_useful_family": "linear_pair",
+      "wall_s": 9.5591
+    },
+    {
+      "name": "negative-window-totient",
+      "family": "affine",
+      "prefix": [
+        -81,
+        -265,
+        -127,
+        -173,
+        -173,
+        -357,
+        -127,
+        -403,
+        -173,
+        -265,
+        -219,
+        -495,
+        -173,
+        -449
+      ],
+      "withheld": [
+        -265,
+        -403,
+        -265,
+        -633
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 8.9355
+    },
+    {
+      "name": "linear-fibonacci-pell",
+      "family": "linear_pair",
+      "prefix": [
+        0,
+        1,
+        0,
+        -1,
+        -6,
+        -19,
+        -54,
+        -143,
+        -366,
+        -917,
+        -2268,
+        -5563
+      ],
+      "withheld": [
+        -13572,
+        -32995,
+        -80028,
+        -193805
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 1,
+          "returned": 1
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 3.13923,
+      "first_useful_family": "linear_pair",
+      "wall_s": 7.7411
+    },
+    {
+      "name": "linear-shifts-catalan-motzkin",
+      "family": "linear_pair",
+      "prefix": [
+        5,
+        10,
+        23,
+        56,
+        144,
+        386,
+        1075,
+        3100,
+        9238,
+        28392,
+        89808,
+        291682
+      ],
+      "withheld": [
+        970168,
+        3295584,
+        11401779,
+        40071228
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 10.0077
+    },
+    {
+      "name": "triple-totient-divisors-sigma",
+      "family": "linear_triple",
+      "prefix": [
+        2,
+        1,
+        2,
+        0,
+        4,
+        -4,
+        6,
+        -3,
+        2,
+        -6,
+        10,
+        -14
+      ],
+      "withheld": [
+        12,
+        -8,
+        -4,
+        -10
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 9.2519
+    },
+    {
+      "name": "product-popcount-totient",
+      "family": "pointwise",
+      "prefix": [
+        0,
+        1,
+        2,
+        4,
+        4,
+        4,
+        12,
+        12,
+        6,
+        8,
+        20,
+        12
+      ],
+      "withheld": [
+        24,
+        18,
+        24,
+        32
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": 1,
+          "correct_rank": 1,
+          "wrong": 4,
+          "available": 5,
+          "returned": 5
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 4.99749,
+      "first_useful_family": "pointwise",
+      "wall_s": 9.4895
+    },
+    {
+      "name": "cauchy-catalan-motzkin",
+      "family": "convolution",
+      "prefix": [
+        1,
+        2,
+        5,
+        13,
+        36,
+        104,
+        312,
+        966,
+        3074,
+        10017,
+        33322,
+        112850
+      ],
+      "withheld": [
+        388165,
+        1353237,
+        4773006,
+        17005781
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 10.1401
+    },
+    {
+      "name": "interleave-primes-partitions",
+      "family": "modclass",
+      "prefix": [
+        3,
+        1,
+        5,
+        1,
+        7,
+        2,
+        11,
+        3,
+        13,
+        5,
+        17,
+        7,
+        19,
+        11,
+        23,
+        15
+      ],
+      "withheld": [
+        29,
+        22,
+        31,
+        30
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 2,
+          "wrong": 1,
+          "available": 5,
+          "returned": 5
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": 2.5096,
+      "first_useful_family": "modclass",
+      "wall_s": 9.9992
+    },
+    {
+      "name": "linear-square-triangular",
+      "family": "linear_pair",
+      "prefix": [
+        0,
+        3,
+        11,
+        24,
+        42,
+        65,
+        93,
+        126,
+        164,
+        207,
+        255,
+        308
+      ],
+      "withheld": [
+        366,
+        429,
+        497,
+        570
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 3,
+          "returned": 3
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 1,
+          "returned": 1
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": 1,
+          "wrong": 0,
+          "available": 1,
+          "returned": 1
+        }
+      },
+      "first_useful_s": 0.00028,
+      "first_useful_family": "quasipolynomial",
+      "wall_s": 7.942
+    },
+    {
+      "name": "unrelated-signed",
+      "family": "control",
+      "prefix": [
+        221,
+        95,
+        185,
+        -136,
+        -65,
+        -202,
+        -217,
+        145,
+        -231,
+        -125,
+        -45,
+        -79
+      ],
+      "withheld": [
+        13,
+        120,
+        -24,
+        119
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 9.8382
+    },
+    {
+      "name": "unrelated-increasing",
+      "family": "control",
+      "prefix": [
+        22,
+        50,
+        137,
+        138,
+        168,
+        238,
+        245,
+        293,
+        294,
+        321,
+        357,
+        403
+      ],
+      "withheld": [
+        499,
+        512,
+        585,
+        652
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 9.9026
+    },
+    {
+      "name": "corrupt-visible-affine",
+      "family": "control",
+      "prefix": [
+        11,
+        48,
+        48,
+        85,
+        122,
+        196,
+        307,
+        492,
+        788,
+        1269,
+        2046,
+        3304,
+        5340,
+        8632
+      ],
+      "withheld": [
+        13960,
+        22581,
+        36530,
+        59100
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 10.0617
+    },
+    {
+      "name": "corrupt-hidden-affine",
+      "family": "control",
+      "prefix": [
+        11,
+        48,
+        48,
+        85,
+        122,
+        196,
+        307,
+        492,
+        788,
+        1269,
+        2046,
+        3304,
+        5339,
+        8632
+      ],
+      "withheld": [
+        13961,
+        22581,
+        36530,
+        59100
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 9.9859
+    },
+    {
+      "name": "shuffled-interleave",
+      "family": "control",
+      "prefix": [
+        17,
+        2,
+        13,
+        31,
+        7,
+        23,
+        5,
+        22,
+        5,
+        11,
+        3,
+        1,
+        29,
+        15,
+        1,
+        3
+      ],
+      "withheld": [
+        30,
+        7,
+        19,
+        11
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 10.2925
+    }
+  ]
+}

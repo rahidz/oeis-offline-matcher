@@ -84,3 +84,55 @@ A same-process probe over representative deep transform and combination branches
 - `--combo-unfiltered` with short queries widens candidate ranking sharply.
 - `--time-cap` governs analysis work. Python startup, JSON emission, and process teardown are outside that internal budget; exhaustive in-memory indexes can make teardown visibly slower.
 - Wall-time cutoffs can stop at slightly different loop boundaries across machines. Fixed check/candidate caps are the reproducibility boundary.
+
+## Blind prefix-to-tail recovery (November 2026)
+
+```bash
+.venv/bin/python scripts/bench_blind.py --json /tmp/oeis-blind.json
+```
+
+The harness constructs 15 fixed hidden identities from the local catalog, plus five controls (two unrelated, a permutation, and the same affine identity corrupted once inside the visible prefix and once just beyond it). It gives the public analyzer only the first 12–16 terms and checks its returned explanations against **all four** unseen consecutive terms. No answer IDs, component hints, or withheld values are sent to analysis. The fixed API search profile caps each query at 12 seconds; it is not the CLI's `--deep` preset.
+
+The analyzer ranks derived explanations, exact hits, affine hits, and formulas separately. The harness checks up to five entries **within each channel**, not an invented global top five. Recovery requires the correct family and generating source for transforms, exact source/offset/coefficients for affine and combinations, and all four predictions correct. A different formula or a preexisting exact OEIS entry can forecast the full tail without recovering its generating identity. Time to first useful explanation is the arrival time of the earliest emitted result that passes the same external tail check; scoring is done after the timed call. For ranked transforms, the harness independently inverts the supported prefix-stable operators against the catalog; it does not treat agreement in transformed space alone as a prediction.
+
+### November 18 run
+
+Per-case inputs, withheld terms and machine-readable outcomes: [before](../runs/blind-20261118/before.json) and [after](../runs/blind-20261118/after.json).
+
+Both runs used the same full index: 401,133 sequences from the November 8 snapshot (`oeisdata` `e62b819dcc59845376a2aa4a858040aab4da5066`), with 6,468,114 affine signatures available to the new analyzer. Python 3.12.3 under WSL2 on an Intel i7-12700, one pass per revision.
+
+| Metric | Before (`7f9a970`) | Research features |
+| --- | ---: | ---: |
+| Generating identity recovered in a channel's top five | 1/15 | 4/15 |
+| All four withheld terms predicted by a channel's top five | 10/15 | 11/15 |
+| All four predicted by a channel's first result | 9/15 | 10/15 |
+| All four predicted by the derived ranking alone, top five | 8/15 | 8/15 |
+| Median time to first useful explanation, same 10 successful cases | 1.993 s | 5.03 ms |
+| Median time for the complete search, all 20 cases | 9.87 s | 9.09 s |
+| Controls with an evaluable but wrong tail | 0/5 | 1/5 |
+
+The new success was `37*F(n)+11`: the affine channel identified the exact generator at rank 1 and an independent recurrence forecast the same tail. Most of the latency gain came from early formula and affine hits rather than faster completion of the search. The shifted pair, triple, convolution, and affine window starting 11 terms into its source (outside the indexed 0–5 window) still had no correct four-term forecast. In the rational affine case, an alternate source forecast correctly; the exact A000984 generator was sixth, behind five unshifted aliases. The two unrelated controls, shuffled query, and visible corruption yielded no evaluable wrong tails. The one wrong control had exactly the same visible prefix as the Fibonacci affine case: only its first hidden term had been changed.
+
+The native next-term feature returned at least one correct four-term continuation in 9/15 positives. It proposed one split inside the withheld window (scaled partial sums of primes, index 13), and one of the predicted values was correct. The cohort is a small fixed test set, not an estimate of corpus-wide recovery or false-positive rates.
+
+In the table, `n` is the zero-based position in the stored term list.
+
+| Hidden generator | Before | After | First useful after |
+| --- | --- | --- | ---: |
+| Partial sums of A000041 | forecast only | forecast only | 7.1 ms |
+| Differences of A001006 | forecast only | forecast only | 504.8 ms |
+| Alternating signs on A000110 | forecast only | forecast only | 503.8 ms |
+| Binomial transform of A000129 | forecast only | forecast only | 2.0 ms |
+| 3 × partial sums of A000040 | forecast only | forecast only | 2.9 ms |
+| 37 × A000045(n) + 11 | — | recovered | 1.7 ms |
+| 3/2 × A000984(n+1) − 7 | forecast only | forecast only | 2.5 ms |
+| 11 − 23 × A000010(n+11) | — | — | — |
+| 2 × A000045(n) − A000129(n) | forecast only | recovered | 2.8 ms |
+| A000108(n+1) + 2 × A001006(n+2) | — | — | — |
+| 2 × A000010(n) + A000005(n) − A000203(n) | — | — | — |
+| Product of A000120 and A000010 | recovered | recovered | 4.60 s |
+| Cauchy convolution of A000108 and A001006 | — | — | — |
+| Interleaved A000040 and A000041 | forecast only | forecast only | 2.51 s |
+| 2 × A000290(n) + A000217(n) | forecast only | recovered | 0.3 ms |
+
+Use `--case NAME` to replay an individual case. To compare an older revision on the same DB and queries, extract its `src` tree and set `PYTHONPATH` to that tree when invoking this script.

@@ -230,7 +230,7 @@ v1.0 decision: same-process threads regressed the representative workload and a 
 - [x] Surface specific contribution leads: unrecorded formulas, unexplained validated tails and missing relationship cross-references.
 - [x] Save complete investigations and compare new terms against saved explanations, retaining notes and ruled-out candidates.
 - [x] Resume within expensive stages and reserve wider search at max even after an early hit.
-- [ ] Run a reproducible blind transform/combination benchmark against the full local snapshot with withheld terms, corruption/noise controls, top-five recovery and latency.
+- [x] Run a reproducible blind transform/combination benchmark against the full local snapshot with withheld terms, corruption/noise controls, top-five recovery and latency.
 
 ## Stretch Track (Post-v1.0 or Time-Permitting)
 
