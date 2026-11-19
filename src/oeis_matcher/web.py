@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -13,6 +14,7 @@ import uuid
 import webbrowser
 from collections import OrderedDict
 from datetime import datetime, timezone
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
@@ -466,15 +468,42 @@ def _open_browser(url: str) -> None:
         except Exception:
             pass
 
-    threading.Thread(target=open_url, daemon=True).start()
+    threading.Thread(target=open_url, daemon=False).start()
 
 
-def serve(host: str = "127.0.0.1", port: int = 8766, open_browser: bool = True) -> None:
+def _already_serving(host: str, port: int) -> bool:
+    conn = HTTPConnection(host, port, timeout=1)
+    try:
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        return response.status == 200 and response.getheader("Server", "").partition(" ")[0] == "oeis-ui/1"
+    except (OSError, HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+def serve(host: str = "127.0.0.1", port: int | None = None, open_browser: bool = True) -> None:
     manager = JobManager()
-    server = make_server(host, port, manager=manager)
+    preferred = 8766 if port is None else port
     shown_host = f"[{host}]" if ":" in host else host
+    try:
+        server = make_server(host, preferred, manager=manager)
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        if _already_serving(host, preferred):
+            url = f"http://{shown_host}:{preferred}/"
+            print(f"OEIS UI already running: {url}", flush=True)
+            if open_browser:
+                _open_browser(url)
+            return
+        if port is not None:
+            raise OSError(errno.EADDRINUSE, f"{shown_host}:{port} is in use; omit --port or use --port 0") from None
+        print(f"Port {preferred} is occupied; using a free port.", file=sys.stderr)
+        server = make_server(host, 0, manager=manager)
     url = f"http://{shown_host}:{server.server_port}/"
-    print(f"OEIS UI: {url}")
+    print(f"OEIS UI: {url}", flush=True)
     if open_browser:
         _open_browser(url)
 

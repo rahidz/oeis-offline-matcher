@@ -120,7 +120,7 @@ scripts/oeis-start -- oeis ui
 scripts/oeis-start -- oeis ui --no-browser
 ```
 
-`oeis ui` serves only on loopback and opens `http://127.0.0.1:8766` in your browser. It provides guided access to sequence and fielded matching, transforms, combinations, full analysis, data health and maintenance, b-file tools, and self-check. Long-running work shows its running time and can be cancelled from the page.
+`oeis ui` serves only on loopback and opens the printed URL in your browser. It prefers port 8766, reuses an existing OEIS UI there, or picks a free port if another service occupies it. It provides guided access to sequence and fielded matching, transforms, combinations, full analysis, data health and maintenance, b-file tools, and self-check. Long-running work shows its running time and can be cancelled from the page.
 
 Choose **Save investigation** after an Analyze run to keep its full input, options,
 results, and catalog and b-file manifest markers. In **Investigations**, add notes,
