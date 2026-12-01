@@ -289,6 +289,9 @@ def _expand_preset_argv(argv: list[str]) -> list[str]:
 
     preset_name: str | None = None
     for i, tok in enumerate(argv):
+        if tok.startswith("--preset="):
+            preset_name = tok.partition("=")[2]
+            break
         if tok == "--preset" and i + 1 < len(argv):
             preset_name = argv[i + 1]
             break
@@ -1301,25 +1304,8 @@ def _term_costs(text: str) -> dict[int, float]:
         raise argparse.ArgumentTypeError("expected comma-separated index:cost pairs") from exc
 
 
-def _run_analyze_command(args) -> int:
-    try:
-        query = parse_query(
-            args.sequence,
-            min_match_length=args.min_match_length,
-            allow_subsequence=args.subsequence,
-        )
-    except QueryParseError as exc:
-        print(f"Invalid query: {exc}")
-        return 2
-
+def _compute_analysis(args, query, on_event):
     db_path = Path(args.db)
-    run_context = {
-        "matcher_version": __version__,
-        "snapshot": _db_marker(db_path.resolve()),
-        "bfile_manifest": _db_marker(Path(args.bfile_db or db_path.with_name("bfiles.db")).resolve()),
-        "sequence_text": args.sequence,
-        "options": {key: _json_compatible(value) for key, value in vars(args).items() if key != "sequence"},
-    } if args.as_json else None
     explicit_excluded_ids = set(_parse_oeis_ids(args.exclude_ids))
     snippet_len = _choose_snippet_len(query.terms, args.show_terms)
     extras = _parse_extra_transforms(args.extra_transforms)
@@ -1537,6 +1523,47 @@ def _run_analyze_command(args) -> int:
         exclude_ids=tuple(sorted(explicit_excluded_ids)),
     )
 
+    result = run_analysis(
+        query,
+        db_path,
+        options,
+        transform_runner=transform_runner if args.tlimit > 0 else None,
+        on_event=on_event,
+        cache_get=cache_get if checkpoint_path is not None else None,
+        cache_put=cache_put if checkpoint_path is not None else None,
+    )
+    if checkpoint_path is not None:
+        result.diagnostics["checkpoint"] = {
+            "enabled": True,
+            "path": str(checkpoint_path),
+            "resumed": checkpoint_loaded,
+            "resumed_stages": resumed_stages,
+            "saved_stages": saved_stages,
+        }
+
+    return result
+
+
+def _run_analyze_command(args, stop_requested) -> int:
+    try:
+        query = parse_query(
+            args.sequence,
+            min_match_length=args.min_match_length,
+            allow_subsequence=args.subsequence,
+        )
+    except QueryParseError as exc:
+        print(f"Invalid query: {exc}")
+        return 2
+
+    db_path = Path(args.db)
+    run_context = {
+        "matcher_version": __version__,
+        "snapshot": _db_marker(db_path.resolve()),
+        "bfile_manifest": _db_marker(Path(args.bfile_db or db_path.with_name("bfiles.db")).resolve()),
+        "sequence_text": args.sequence,
+        "options": {key: _json_compatible(value) for key, value in vars(args).items() if key != "sequence"},
+    } if args.as_json else None
+
     def format_match(match: Match, *, transform: bool = False) -> str:
         name = f" - {match.name}" if match.name else ""
         snippet = f" terms={','.join(str(term) for term in match.snippet)}" if match.snippet else ""
@@ -1558,7 +1585,6 @@ def _run_analyze_command(args) -> int:
 
     stream = bool(args.stream and not args.as_json)
     printed: dict[str, set[tuple]] = {}
-    excluded_ids = set(explicit_excluded_ids)
     headings = {
         "exact": "Exact matches:",
         "transform": "Transform matches:",
@@ -1582,7 +1608,6 @@ def _run_analyze_command(args) -> int:
             print(_fmt_combo_line(value, show_coeffs=stage in {"combination", "expanded_pair"}), flush=True)
 
     def on_event(event: AnalysisEvent) -> None:
-        nonlocal excluded_ids
         if not stream:
             return
         if event.kind == "stage_start":
@@ -1598,8 +1623,6 @@ def _run_analyze_command(args) -> int:
             elif event.stage == "triple":
                 print("  (no regular triple combos found; trying expanded DB-wide search…)", flush=True)
         elif event.kind == "match" and event.value is not None:
-            if isinstance(event.value, CombinationMatch) and any(seq_id in excluded_ids for seq_id in event.value.ids):
-                return
             key = event_key(event.value)
             if key not in printed.setdefault(event.stage, set()):
                 printed[event.stage].add(key)
@@ -1610,9 +1633,6 @@ def _run_analyze_command(args) -> int:
                     print(format_quasipolynomial(event.value), flush=True)
                 return
             values = list(event.value or ())
-            if event.stage == "exact":
-                if args.preset in {"deep", "max"}:
-                    excluded_ids.update(match.id for match in values)
             if event.stage == "candidates":
                 diag = event.details.get("diagnostics") or {}
                 print(
@@ -1640,28 +1660,14 @@ def _run_analyze_command(args) -> int:
                 else:
                     print("  (none)", flush=True)
 
-    result = run_analysis(
-        query,
-        db_path,
-        options,
-        transform_runner=transform_runner if args.tlimit > 0 else None,
-        on_event=on_event,
-        cache_get=cache_get if checkpoint_path is not None else None,
-        cache_put=cache_put if checkpoint_path is not None else None,
-    )
-    if checkpoint_path is not None:
-        result.diagnostics["checkpoint"] = {
-            "enabled": True,
-            "path": str(checkpoint_path),
-            "resumed": checkpoint_loaded,
-            "resumed_stages": resumed_stages,
-            "saved_stages": saved_stages,
-        }
+    from .analyze_job import supervise_analysis
 
+    result = supervise_analysis(args, query, _compute_analysis, on_event, stop_requested)
+    cancelled = result.diagnostics.get("stop_reason") == "cancelled"
     if args.as_json:
         result.diagnostics["run_context"] = run_context
         print(json.dumps(result.to_dict(show_formula=args.show_formula), indent=2))
-        return 0
+        return 130 if cancelled else 0
 
     if result.formulas:
         print("\nDiscovered formulas:")
@@ -1739,12 +1745,14 @@ def _run_analyze_command(args) -> int:
         print_combo_section("Convolution combination matches", result.convolution_combinations or [])
         if result.diagnostics.get("time_budget_exhausted"):
             print("\n(Time budget reached; stopping early.)")
+    if cancelled:
+        print("\n(Cancelled; showing results found so far.)")
     timings = result.diagnostics.get("timings_ms") or {}
     if timings:
         print("\nTimings (ms):")
         for name, value in timings.items():
             print(f"  {name}: {float(value):.1f}")
-    return 0
+    return 130 if cancelled else 0
 
 
 def format_quasipolynomial(fit: dict) -> str:
@@ -3249,8 +3257,11 @@ def _main(argv=None):
         return 0 if ok else 2
 
     if args.cmd == "analyze":
+        from .analyze_job import stop_requests
+
         try:
-            return _run_analyze_command(args)
+            with stop_requests() as stop_requested:
+                return _run_analyze_command(args, stop_requested)
         except (ValueError, FileNotFoundError) as exc:
             print(f"analyze: {exc}", file=sys.stderr)
             return 2

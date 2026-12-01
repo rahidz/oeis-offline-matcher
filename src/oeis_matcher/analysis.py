@@ -327,6 +327,15 @@ def run_analysis(
     started = time_fn()
     cached = cache_get("exact")
     exact_complete = complete(cached)
+    exact_reported = 0
+
+    def on_exact(match: Match) -> None:
+        nonlocal exact_reported
+        if match.id not in explicit_excluded_ids and exact_reported < options.exact_limit:
+            exact_reported += 1
+            emit("match", "exact", match)
+
+    exact_callback = on_exact if on_event is not None else None
     if exact_complete:
         exact_matches = filter_matches(cached.get("matches") or ())
         if options.exact_limit > 0:
@@ -341,6 +350,7 @@ def run_analysis(
             snippet_len=options.show_terms,
             deadline_s=deadline,
             time_fn=time_fn,
+            on_match=exact_callback,
         )
         exact_matches = filter_matches(exact_matches)
         if options.exact_limit > 0:
@@ -360,6 +370,7 @@ def run_analysis(
                 snippet_len=options.show_terms,
                 deadline_s=deadline,
                 time_fn=time_fn,
+                on_match=exact_callback,
             )
             exact_matches = filter_matches(exact_matches)
             if options.exact_limit > 0:
@@ -373,6 +384,7 @@ def run_analysis(
                         snippet_len=options.show_terms,
                         deadline_s=deadline,
                         time_fn=time_fn,
+                        on_match=exact_callback,
                     )
                 )
                 if options.exact_limit > 0:
@@ -403,20 +415,27 @@ def run_analysis(
     transform_probe_cap: float | None = None
     transform_refined = False
     defer_transform_refine = False
+    transform_elapsed = 0.0
 
     transform_row = cache_get("transform")
 
     def run_transforms(cap, callback):
-        nonlocal transform_row
+        nonlocal transform_row, transform_elapsed
         cursor = cursor_for("transform", transform_row)
+        started = time_fn()
         raw_matches = transform_runner(cap, callback, cursor, time_fn)
+        transform_elapsed += time_fn() - started
         matches = filter_matches(raw_matches)
         # Continue from the same chain even for probe/refinement in one invocation.
         transform_row = ({**cursor.snapshot(), "preview": matches} if cursor.paused
-                         else {"complete": True, "matches": raw_matches})
+                         else {"complete": True, "matches": raw_matches, "work": cursor.work})
         if persistent:
             cache_put("transform", transform_row)
         return matches
+
+    def on_transform(match: Match) -> None:
+        if match.id not in exclude_ids:
+            emit("match", "transform", match)
 
     emit("stage_start", "transform")
     started = time_fn()
@@ -433,18 +452,21 @@ def run_analysis(
                     effective_cap = transform_probe_cap = probe
                     transform_probe_used = True
 
-            def on_transform(match: Match) -> None:
-                if match.id not in exclude_ids:
-                    emit("match", "transform", match)
-
             transform_matches = run_transforms(effective_cap, on_transform)
             defer_transform_refine = transform_probe_used and not complete(transform_row)
     timed("transform", started)
-    emit("stage_end", "transform", transform_matches, cached=transform_cached)
+    emit("stage_end", "transform", transform_matches, cached=transform_cached,
+         factorization_skipped_chains=(transform_row or {}).get("work", 0))
 
     emit("stage_start", "similarity")
     started = time_fn()
     cached = cache_get("similarity")
+
+    def similarity_preview(candidates):
+        return [candidate.to_dict() for candidate in candidates if candidate.record.id not in exclude_ids][
+            : options.similarity_limit
+        ]
+
     if complete(cached):
         similarity_rows = [dict(row) for row in cached.get("matches") or ()]
     elif options.similarity_limit > 0 and budget.available():
@@ -461,12 +483,9 @@ def run_analysis(
             deadline_s=deadline,
             time_fn=time_fn,
             cursor=cursor,
+            on_preview=(lambda rows: emit("preview", "similarity", similarity_preview(rows))) if on_event else None,
         )
-        similarity_rows = [
-            candidate.to_dict()
-            for candidate in candidates
-            if candidate.record.id not in exclude_ids
-        ][: options.similarity_limit]
+        similarity_rows = similarity_preview(candidates)
         save_search("similarity", cursor, similarity_rows, derived_saveable)
     else:
         similarity_rows = preview(cached)
@@ -682,16 +701,19 @@ def run_analysis(
     modclass_matches = attach_candidate_provenance(modclass_matches, provenance)
 
     if defer_transform_refine and budget.available():
-        cap_time = budget.cap(options.transform_max_time)
+        remaining_transform = (None if options.transform_max_time is None
+                               else options.transform_max_time - transform_elapsed)
+        cap_time = budget.cap(remaining_transform)
         if cap_time is None or cap_time > 0:
             emit("stage_start", "transform_refine")
             started = time_fn()
-            transform_matches = run_transforms(cap_time, None)
+            transform_matches = run_transforms(cap_time, on_transform)
             transform_refined = True
             timed("transform_refine", started)
             if options.collect_timings:
                 timings["transform_ms"] = timings.get("transform_ms", 0.0) + timings["transform_refine_ms"]
-            emit("stage_end", "transform_refine", transform_matches)
+            emit("stage_end", "transform_refine", transform_matches,
+                 factorization_skipped_chains=(transform_row or {}).get("work", 0))
 
     result = AnalysisResult(
         query=query.terms, exact_matches=exact_matches, transform_matches=transform_matches,
@@ -700,6 +722,9 @@ def run_analysis(
         convolution_combinations=convolution_matches, quasipolynomial=quasipolynomial,
         affine_matches=affine_matches, formulas=formulas, bfile_windows=windows,
     )
+    # The search may have timed out even if its reserved finalization time
+    # has not been consumed.
+    search_budget_exhausted = budget.exhausted()
     budget.total = options.total_max_time
     if budget.available():
         from .bfiles import LocalBFiles
@@ -711,12 +736,15 @@ def run_analysis(
         if bfile_db.is_file() or roots:
             from .bfile_validation import extend_bfile_candidates
 
+            emit("stage_start", "bfile_extensions")
             result.bfile_extensions = extend_bfile_candidates(
                 result, db_path, bfiles=local, exact_limit=options.exact_limit, min_match_length=query.min_match_length,
                 next_terms=options.prediction_horizon, exclude_ids=explicit_excluded_ids,
                 deadline_s=stage_deadline(0.5), time_fn=time_fn,
             )
+            emit("stage_end", "bfile_extensions", result.bfile_extensions)
         if options.prediction_horizon and budget.available():
+            emit("stage_start", "next_term")
             result.next_term = recommend_continuations(
                 query.terms, db_path, exact_matches=result.exact_matches,
                 combinations=[*combo_matches, *triple_matches], formulas=formulas,
@@ -725,7 +753,9 @@ def run_analysis(
                 horizon=options.prediction_horizon, index_origin=options.index_origin,
                 costs=options.term_costs, max_cost=options.max_term_cost, should_stop=budget.exhausted, bfiles=local,
             )
+            emit("stage_end", "next_term", result.next_term)
 
+    emit("stage_start", "ranking")
     families = {
         "linear_pair": combo_matches,
         "linear_triple": triple_matches,
@@ -825,12 +855,14 @@ def run_analysis(
             "combo_stage_requested": combo_requested,
             "transform_probe_used": transform_probe_used,
             "transform_refined": transform_refined,
+            **({"factorization_skipped_chains": transform_row["work"]} if (transform_row or {}).get("work") else {}),
             **({"expanded_pair_reserved_s": expanded_pair_reserve} if expanded_pair_reserve else {}),
             **({"transform_probe_cap_s": transform_probe_cap} if transform_probe_cap is not None else {}),
         },
         **({"candidate_bucket": bucket_diag} if bucket_diag is not None else {}),
         **({"subsequence_fallback": True} if fallback_used else {}),
-        **({"time_budget_exhausted": True} if budget.exhausted() else {}),
+        **({"time_budget_exhausted": True, "stop_reason": "time_limit"}
+           if search_budget_exhausted or budget.exhausted() else {}),
         **({"timings_ms": timings} if options.collect_timings else {}),
     }
     result.combined_combinations = combined

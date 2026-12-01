@@ -1,17 +1,23 @@
 from pathlib import Path
 
+import pytest
+
 from oeis_matcher.build_index import build_index
 from oeis_matcher.query import parse_query
+from oeis_matcher.search_cursor import SearchCursor
 from oeis_matcher.transform_search import search_transform_matches
 from oeis_matcher.transforms import (
     Transform,
+    _factor,
+    _TransformDeadlineReached,
     abs_transform,
     cumulative_product_transform,
-    diff_transform,
     default_transforms,
+    diff_transform,
     make_affine,
     make_scale,
     make_shift,
+    omega_transform,
 )
 
 
@@ -61,6 +67,36 @@ def test_transform_scale_hits_scaled_sequence(tmp_path: Path):
     hit = next(m for m in matches if m.id == "A100000")
     assert hit.transform_desc is not None and "scale(2)" in hit.transform_desc
     assert hit.explanation and "Multiply by 2" in hit.explanation
+
+
+def test_bounded_factorization_recognizes_large_prime_cofactor():
+    # This signed Stirling transform output previously ran trial division for
+    # the square root of its final prime factor, ignoring the search deadline.
+    assert _factor(427303243948082917274, lambda: False) == {2: 1, 137: 1, 1559500890321470501: 1}
+
+
+def test_factorization_checks_deadline_during_trial_division():
+    time_up = iter([False, False, True])
+    with pytest.raises(_TransformDeadlineReached):
+        _factor(1_000_000_007 * 1_000_000_009, lambda: next(time_up))
+
+
+def test_hard_factorization_does_not_block_other_chains(tmp_path: Path):
+    stripped, names = _make_sample_raw(tmp_path)
+    db = tmp_path / "oeis.db"
+    build_index(stripped, names, None, db, max_terms=10)
+    query = parse_query("1,2,3,4,5")
+    semiprime = 1_000_000_007 * 1_000_000_009
+    cursor = SearchCursor()
+
+    matches = search_transform_matches(
+        query, db, max_time_s=1.0, cursor=cursor, full_scan=True,
+        transforms=[Transform("inflate", lambda seq: [semiprime * n for n in seq]), omega_transform(), make_scale(2)],
+    )
+
+    assert not cursor.paused
+    assert cursor.work == 1
+    assert any(match.id == "A100000" and match.transform_desc == "scale(2)" for match in matches)
 
 
 def test_transform_extra_ops(tmp_path: Path):

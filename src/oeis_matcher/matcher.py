@@ -246,6 +246,7 @@ def match_exact(
     max_time_s: float | None = None,
     deadline_s: float | None = None,
     time_fn: Callable[[], float] = time.perf_counter,
+    on_match: Callable[[Match], None] | None = None,
 ) -> List[Match]:
     """
     Find prefix (and optionally subsequence) matches.
@@ -270,41 +271,31 @@ def match_exact(
         if deadline is not None and time_fn() >= deadline:
             break
         if _is_prefix(qterms, seq.terms):
-            results.append(
-                Match(
-                    id=seq.id,
-                    name=seq.name,
-                    keywords=seq.keywords,
-                    seq_offset=seq.offset,
-                    formula=seq.formula,
-                    has_formula=seq.has_formula,
-                    match_type="prefix",
-                    offset=0,
-                    length=len(qterms),
-                    snippet=seq.terms[:snippet_len] if snippet_len else None,
-                    score=len(qterms),
-                    evidence=exact_evidence(known_terms, known_terms),
-                )
-            )
+            match_type, offset, score = "prefix", 0, len(qterms)
         elif query.allow_subsequence:
-            off = _kmp_offset(qterms, seq.terms)
-            if off != -1:
-                results.append(
-                    Match(
-                        id=seq.id,
-                        name=seq.name,
-                        keywords=seq.keywords,
-                        seq_offset=seq.offset,
-                        formula=seq.formula,
-                        has_formula=seq.has_formula,
-                        match_type="subsequence",
-                        offset=off,
-                        length=len(qterms),
-                        snippet=seq.terms[:snippet_len] if snippet_len else None,
-                        score=len(qterms) - 0.5,
-                        evidence=exact_evidence(known_terms, known_terms),
-                )
-            )
+            offset = _kmp_offset(qterms, seq.terms)
+            if offset == -1:
+                continue
+            match_type, score = "subsequence", len(qterms) - 0.5
+        else:
+            continue
+        match = Match(
+            id=seq.id,
+            name=seq.name,
+            keywords=seq.keywords,
+            seq_offset=seq.offset,
+            formula=seq.formula,
+            has_formula=seq.has_formula,
+            match_type=match_type,
+            offset=offset,
+            length=len(qterms),
+            snippet=seq.terms[:snippet_len] if snippet_len else None,
+            score=score,
+            evidence=exact_evidence(known_terms, known_terms),
+        )
+        results.append(match)
+        if on_match is not None:
+            on_match(match)
         if limit and len(results) >= limit:
             break
 
@@ -432,6 +423,7 @@ class DBExactMatcher:
         max_time_s: float | None = None,
         deadline_s: float | None = None,
         time_fn: Callable[[], float] = time.perf_counter,
+        on_match: Callable[[Match], None] | None = None,
     ) -> list[Match]:
         qterms = query.terms
         qlen = len(qterms)
@@ -463,22 +455,37 @@ class DBExactMatcher:
         def _maybe_limit(sql: str) -> str:
             return (sql + " LIMIT ?") if limit is not None else sql
 
-        def _run_query(sql: str, params: list[object]) -> list[sqlite3.Row]:
-            if deadline is None:
-                return self._conn.execute(sql, params).fetchall()
-
-            def _progress() -> int:
-                return 1 if time_fn() >= deadline else 0
-
-            self._conn.set_progress_handler(_progress, 2000)
+        def _run_query(sql: str, params: list[object]) -> Iterable[sqlite3.Row]:
+            if deadline is not None:
+                self._conn.set_progress_handler(lambda: int(time_fn() >= deadline), 2000)
             try:
-                return self._conn.execute(sql, params).fetchall()
+                for row in self._conn.execute(sql, params):
+                    yield row
+                    if deadline is not None and time_fn() >= deadline:
+                        return
             except sqlite3.OperationalError as exc:
-                if "interrupted" in str(exc).lower():
-                    return []
-                raise
+                if deadline is None or exc.sqlite_errorcode != sqlite3.SQLITE_INTERRUPT:
+                    raise
             finally:
-                self._conn.set_progress_handler(None, 0)
+                if deadline is not None:
+                    self._conn.set_progress_handler(None, 0)
+
+        def add_match(row: sqlite3.Row, match_type: str, offset: int, score: float) -> None:
+            match = _row_to_match(
+                row,
+                match_type=match_type,
+                offset=offset,
+                length=qlen,
+                snippet_len=snippet_len,
+                score=score,
+                has_kw=self._has_kw,
+                has_off=self._has_off,
+                has_formula_flag=self._has_formula_flag,
+                has_formula_text=self._has_formula_text,
+            )
+            results.append(match)
+            if on_match is not None:
+                on_match(match)
 
         # Prefix matches
         if deadline is not None and time_fn() >= deadline:
@@ -503,22 +510,7 @@ class DBExactMatcher:
         )
         prefix_rows = _run_query(prefix_sql, prefix_params + ([limit] if limit is not None else []))
         for row in prefix_rows:
-            if deadline is not None and time_fn() >= deadline:
-                break
-            results.append(
-                _row_to_match(
-                    row,
-                    match_type="prefix",
-                    offset=0,
-                    length=qlen,
-                    snippet_len=snippet_len,
-                    score=float(qlen),
-                    has_kw=self._has_kw,
-                    has_off=self._has_off,
-                    has_formula_flag=self._has_formula_flag,
-                    has_formula_text=self._has_formula_text,
-                )
-            )
+            add_match(row, "prefix", 0, float(qlen))
 
         if (not query.allow_subsequence) or (limit is not None and len(results) >= limit):
             return results[:limit] if limit is not None else results
@@ -542,15 +534,21 @@ class DBExactMatcher:
             subseq_where.append(f"id NOT IN ({placeholders})")
             subseq_params.extend(prefix_ids)
 
-        subseq_sql = _maybe_limit(f"SELECT {self._select} FROM sequences WHERE " + " AND ".join(subseq_where))
+        # Python's SQLite iterator steps to the next row before handing over
+        # the current one. Give every hit a following marker so scanning the
+        # rest of the catalog cannot hide that hit until the next result.
+        subseq_sql = _maybe_limit(
+            f"SELECT {self._select}, keep_row FROM sequences "
+            "CROSS JOIN (SELECT 1 AS keep_row UNION ALL SELECT 0) WHERE " + " AND ".join(subseq_where)
+        )
         if remaining is not None:
-            subseq_params2 = subseq_params + [remaining]
+            subseq_params2 = subseq_params + [2 * remaining]
         else:
             subseq_params2 = subseq_params
         subseq_rows = _run_query(subseq_sql, subseq_params2)
         for row in subseq_rows:
-            if deadline is not None and time_fn() >= deadline:
-                break
+            if not row["keep_row"]:
+                continue
             terms_text = row["terms"] or ""
             hay = "," + terms_text + ","
             needle = "," + pattern + ","
@@ -559,20 +557,7 @@ class DBExactMatcher:
                 continue
             # With a leading comma, the number of commas before the match equals the 0-based term offset.
             offset = hay[:pos].count(",")
-            results.append(
-                _row_to_match(
-                    row,
-                    match_type="subsequence",
-                    offset=offset,
-                    length=qlen,
-                    snippet_len=snippet_len,
-                    score=float(qlen) - 0.5,
-                    has_kw=self._has_kw,
-                    has_off=self._has_off,
-                    has_formula_flag=self._has_formula_flag,
-                    has_formula_text=self._has_formula_text,
-                )
-            )
+            add_match(row, "subsequence", offset, float(qlen) - 0.5)
 
         results.sort(key=lambda m: (0 if m.match_type == "prefix" else 1, -m.length, m.offset))
         return results[:limit] if limit is not None else results
@@ -587,6 +572,7 @@ def match_exact_db(
     max_time_s: float | None = None,
     deadline_s: float | None = None,
     time_fn: Callable[[], float] = time.perf_counter,
+    on_match: Callable[[Match], None] | None = None,
 ) -> list[Match]:
     """
     Exact prefix/subsequence matching using SQLite string predicates.
@@ -609,6 +595,7 @@ def match_exact_db(
             max_time_s=max_time_s,
             deadline_s=deadline_s,
             time_fn=time_fn,
+            on_match=on_match,
         )
 
     with sqlite3.connect(str(Path(db_path))) as conn:
@@ -619,4 +606,5 @@ def match_exact_db(
             max_time_s=max_time_s,
             deadline_s=deadline_s,
             time_fn=time_fn,
+            on_match=on_match,
         )

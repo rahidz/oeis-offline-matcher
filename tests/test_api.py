@@ -462,6 +462,39 @@ def test_analyze_sequence_exposes_ordered_stage_events_and_global_budget(tmp_pat
     assert events[-1].stage == "ranking"
 
 
+def test_analyze_reports_exact_matches_during_wildcard_subsequence_fallback(tmp_path: Path):
+    stripped = tmp_path / "stripped.txt"
+    stripped.write_text("A400000 1,2,3,4,5,6\nA400001 1,2,3,4,5,7\nA400002 1,2,3,4,5,8\n")
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db)
+    events = []
+    result = analyze_sequence(
+        [2, None, 4, 5], db_path=db, exact_limit=1, exclude_ids=("A400000",),
+        transform_limit=0, on_event=events.append, as_dataclass=True,
+    )
+
+    exact_events = [event for event in events if event.stage == "exact"]
+    assert [event.kind for event in exact_events] == ["stage_start", "match", "stage_end"]
+    assert [exact_events[1].value] == result.exact_matches == exact_events[2].value
+    assert exact_events[1].value.id == "A400001"
+    assert exact_events[1].value.offset == 1
+
+
+def test_analyze_similarity_previews_are_bounded_and_exclude_requested_ids(tmp_path: Path):
+    stripped, names = _make_sample_raw(tmp_path)
+    db = tmp_path / "oeis.db"
+    build_index(stripped, names, None, db)
+    events = []
+
+    result = analyze_sequence(
+        "1,2,3,4,5", db_path=db, transform_limit=0, similarity=1,
+        exclude_ids=("A400001",), on_event=events.append,
+    )
+    previews = [e.value for e in events if e.stage == "similarity" and e.kind == "preview"]
+    assert previews and previews[-1] == result["similarity"]
+    assert all(len(rows) <= 1 and all(r["id"] != "A400001" for r in rows) for rows in previews)
+
+
 def test_api_deep_preset_uses_shared_reranking_contract(tmp_path: Path):
     stripped, names = _make_sample_raw(tmp_path)
     db = tmp_path / "oeis.db"

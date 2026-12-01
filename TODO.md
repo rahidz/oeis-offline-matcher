@@ -131,6 +131,7 @@ Complete this gate before declaring the feature-complete phases or milestones do
 - [x] Translate preset contracts into concrete `PRESETS` defaults in `src/oeis_matcher/cli.py` (time caps, candidate caps, transform/combination breadth).
 - [x] Add preset contract tests/bench checks to keep real runtime behavior aligned with the documented intent.
 - [x] Ensure every stage is bounded by both per-stage and global budgets.
+- [x] Enforce the Analyze wall-clock cutoff outside the search worker and return partial findings on timeout or cancellation in the CLI and workbench.
 - [x] Add checkpoint/resume support for long exhaustive runs (optional persisted state).
 - [x] Improve stage scheduling for better time-to-first-meaningful-hit.
 

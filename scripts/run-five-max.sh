@@ -24,16 +24,12 @@ for i in "${!sequences[@]}"; do
   name="sequence-$((i + 1))"
   echo "$(date -Is) START $name: ${sequences[$i]}"
   status=0
-  # Enforce a hard wall limit even if a search stage overruns its own budget.
-  # Streaming text and completed-stage checkpoints survive a forced stop.
-  timeout --signal=KILL 3600s \
-    "$ROOT/scripts/oeis-start" --no-status --no-refresh-if-stale -- \
+  "$ROOT/scripts/oeis-start" --no-status --no-refresh-if-stale -- \
     oeis analyze "${sequences[$i]}" --max --time-cap 3600 \
     --checkpoint "$OUT/$name.checkpoint.json" \
     > "$OUT/$name.txt" 2>&1 || status=$?
   case "$status" in
     0) echo "$(date -Is) DONE $name" ;;
-    124|137) echo "$(date -Is) TIME LIMIT $name (exit $status; partial results saved)" ;;
     *) echo "$(date -Is) FAILED $name (exit $status); continuing"; failed=1 ;;
   esac
 done

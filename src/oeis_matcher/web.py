@@ -34,6 +34,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
 LOOPBACKS = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY = 64 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
+ANALYZE_STOP_GRACE = 5
 
 
 def _now() -> str:
@@ -72,7 +73,7 @@ class JobManager:
         self.lock = threading.Lock()
 
     def _snapshot(self, job: dict) -> dict:
-        return {key: value for key, value in job.items() if key not in {"process", "cancel_requested"}}
+        return {key: value for key, value in job.items() if key != "process"}
 
     def _summary(self, job: dict) -> dict:
         return {
@@ -164,22 +165,20 @@ class JobManager:
                 errors="replace",
                 start_new_session=os.name != "nt",
             )
-            with self.lock:
-                job["process"] = process
-                cancelled = job["cancel_requested"]
-            if cancelled:
-                self._stop(process)
-            stdout, stderr, truncated = self._capture(process, full_stdout=job["command"] == "analyze")
+            stdout, stderr, truncated = self._capture(job, process)
             returncode = process.returncode
             try:
                 output = json.loads(stdout) if stdout.strip() else None
                 output_type = "json" if stdout.strip() else None
             except json.JSONDecodeError:
                 output, output_type = stdout, "text"
+            diagnostics = output.get("diagnostics") if isinstance(output, dict) else None
+            reason = diagnostics.get("stop_reason") if isinstance(diagnostics, dict) else None
             with self.lock:
+                cancelled = reason == "cancelled" or (job["cancel_requested"] and reason != "time_limit")
                 self._complete(
                     job,
-                    status="cancelled" if job["cancel_requested"] else ("completed" if returncode == 0 else "failed"),
+                    status="cancelled" if cancelled else ("completed" if returncode == 0 else "failed"),
                     finished_at=job["finished_at"] or _now(),
                     returncode=returncode,
                     output=output,
@@ -198,13 +197,13 @@ class JobManager:
                 self.workers.pop(job_id, None)
                 self._prune()
 
-    @staticmethod
-    def _capture(process: subprocess.Popen, *, full_stdout: bool = False) -> tuple[str, str, bool]:
+    def _capture(self, job: dict, process: subprocess.Popen) -> tuple[str, str, bool]:
         captured: dict[str, str] = {}
         truncated = [False]
+        analyze = job["command"] == "analyze"
 
         def read(name: str, stream) -> None:
-            if full_stdout and name == "stdout":
+            if analyze and name == "stdout":
                 captured[name] = stream.read()
                 return
             parts, remaining = [], MAX_OUTPUT
@@ -223,21 +222,27 @@ class JobManager:
         ]
         for reader in readers:
             reader.start()
+        with self.lock:
+            job["process"] = process
+            cancelled = job["cancel_requested"]
+        if cancelled:
+            self._stop(process, analyze=analyze)
         process.wait()
         for reader in readers:
             reader.join()
         return captured.get("stdout", ""), captured.get("stderr", ""), truncated[0]
 
     @staticmethod
-    def _stop(process: subprocess.Popen) -> None:
+    def _stop(process: subprocess.Popen, *, analyze: bool) -> None:
         if process.poll() is not None:
             return
         try:
-            if os.name != "nt":
-                os.killpg(process.pid, signal.SIGTERM)
-            else:
+            if analyze or os.name == "nt":
+                # Let the Analyze supervisor stop its worker and publish partial JSON.
                 process.terminate()
-            process.wait(timeout=1)
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=ANALYZE_STOP_GRACE if analyze else 1)
         except (OSError, subprocess.TimeoutExpired):
             if process.poll() is None:
                 try:
@@ -269,11 +274,12 @@ class JobManager:
             job = self.jobs[job_id]
             if job["status"] != "running":
                 return self._snapshot(job)
+            process = None if job["cancel_requested"] else job["process"]
             job["cancel_requested"] = True
-            process = job["process"]
+            analyze = job["command"] == "analyze"
             worker = self.workers.get(job_id)
         if process is not None:
-            self._stop(process)
+            self._stop(process, analyze=analyze)
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout=2)
         with self.lock:
@@ -287,7 +293,7 @@ class JobManager:
         if active_id is not None:
             self.cancel(active_id)
         for worker in workers:
-            worker.join(timeout=3)
+            worker.join(timeout=ANALYZE_STOP_GRACE + 2)
 
 
 def _status() -> dict:
@@ -404,10 +410,10 @@ def make_handler(manager: JobManager):
                     if not isinstance(payload.get("job_id"), str):
                         raise ValueError("job_id must be a string")
                     job = manager.get(payload["job_id"])
-                    if job["command"] != "analyze" or job["status"] != "completed" or not isinstance(
+                    if job["command"] != "analyze" or job["status"] not in {"completed", "cancelled"} or not isinstance(
                         (job["output"] or {}).get("query") if isinstance(job["output"], dict) else None, list
                     ):
-                        raise ValueError("only a completed analysis can start an investigation")
+                        raise ValueError("only analysis results can start an investigation")
                     return self._json(201, manager.investigations.create(job))
                 if not isinstance(payload, dict) or not isinstance(payload.get("command"), str):
                     raise ValueError("body must contain command and args")

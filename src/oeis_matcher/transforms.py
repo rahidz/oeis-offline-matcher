@@ -1,11 +1,26 @@
 from __future__ import annotations
 
+import math
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import product
 from typing import Callable, Iterable, List, Sequence, Tuple
-import math
 
 TransformFunc = Callable[[List[int]], List[int]]
+
+# Arithmetic chains can receive enormous *intermediate* values even when the
+# original query is small. The search sets this only for time-bounded runs.
+_factorization_stop: ContextVar[Callable[[], bool] | None] = ContextVar("factorization_stop", default=None)
+FACTOR_TRIAL_DIVISOR_LIMIT = 20_001
+
+
+class _FactorizationSkipped(Exception):
+    pass
+
+
+class _TransformDeadlineReached(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -733,20 +748,66 @@ def mobius_transform() -> Transform:
     return Transform(name="mobius", func=_mob)
 
 
-def _factor_abs(n: int) -> dict[int, int]:
-    """Return prime factorization of |n| as {p: exponent}. Returns {} for |n| in {0,1}."""
-    m = abs(n)
+def _is_prime_64(n: int) -> bool:
+    # All callers have already removed factors through 97. The first 12
+    # prime bases make Miller–Rabin deterministic below 2**64.
+    odd, shifts = n - 1, 0
+    while odd % 2 == 0:
+        odd //= 2
+        shifts += 1
+    for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        x = pow(base, odd, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(shifts - 1):
+            x = x * x % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _factor(m: int, should_stop: Callable[[], bool] | None = None) -> dict[int, int] | None:
     factors: dict[int, int] = {}
     if m <= 1:
         return factors
+    if should_stop is not None and should_stop():
+        raise _TransformDeadlineReached
     d = 2
+    last_primality_test = None
     while d * d <= m:
+        if d >= 101 and m < 2**64 and m != last_primality_test:
+            if _is_prime_64(m):
+                break
+            last_primality_test = m
+        if should_stop is not None:
+            if d % 512 == 3 and should_stop():
+                raise _TransformDeadlineReached
+            if d > FACTOR_TRIAL_DIVISOR_LIMIT:
+                return None
         while m % d == 0:
-            factors[d] = factors.get(d, 0) + 1
+            power = factors[d] = factors.get(d, 0) + 1
             m //= d
+            if should_stop is not None and power % 256 == 0 and should_stop():
+                raise _TransformDeadlineReached
         d += 1 if d == 2 else 2  # skip even numbers after 2
     if m > 1:
         factors[m] = factors.get(m, 0) + 1
+    return factors
+
+
+@lru_cache(maxsize=2048)
+def _factor_bounded(m: int) -> dict[int, int] | None:
+    return _factor(m, _factorization_stop.get())
+
+
+def _factor_abs(n: int) -> dict[int, int]:
+    """Return the exact factors of |n|, or abort this time-bounded chain."""
+    m = abs(n)
+    factors = _factor(m) if _factorization_stop.get() is None else _factor_bounded(m)
+    if factors is None:
+        raise _FactorizationSkipped
     return factors
 
 

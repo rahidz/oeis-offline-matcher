@@ -1,3 +1,4 @@
+from itertools import count
 from pathlib import Path
 
 from oeis_matcher.build_index import build_index
@@ -64,3 +65,23 @@ def test_match_exact_db_skips_integers_too_large_for_text_index(tmp_path: Path):
     db = _build_db(tmp_path)
     q = SequenceQuery(terms=[1, 2, 10**5000], min_match_length=1, allow_subsequence=False)
     assert match_exact_db(q, db) == []
+
+
+def test_subsequence_scan_returns_a_lone_early_hit_when_sql_is_interrupted(tmp_path: Path):
+    stripped = tmp_path / "stripped.txt"
+    stripped.write_text("A800000 0,1,2,3,4,5\n" + "".join(
+        f"A{i} 0,7,7,7,7,7\n" for i in range(800001, 802001)
+    ))
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db)
+    ticks = count()
+    seen = []
+
+    hits = match_exact_db(
+        SequenceQuery([1, 2, 3, 4, 5], 5, True), db, limit=10,
+        deadline_s=4, time_fn=lambda: next(ticks), on_match=seen.append,
+    )
+
+    assert next(ticks) == 5
+    assert hits == seen
+    assert [m.id for m in hits] == ["A800000"]

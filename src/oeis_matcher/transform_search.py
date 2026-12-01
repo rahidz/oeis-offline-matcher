@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
 from typing import Callable, Iterable, List, Sequence
-import math
 
 from .evidence import evidence_score, exact_evidence
-from .matcher import DBExactMatcher, match_exact, candidate_sequences
+from .matcher import DBExactMatcher, candidate_sequences, match_exact
 from .models import Match, SequenceQuery, SequenceRecord
 from .search_cursor import SearchCursor
 from .storage import invariant_stats
-from .transforms import Transform, apply_chain, default_transforms, describe_chain
+from .transforms import (
+    Transform,
+    _factorization_stop,
+    _FactorizationSkipped,
+    _TransformDeadlineReached,
+    apply_chain,
+    default_transforms,
+    describe_chain,
+)
+
 
 def _popularity_bonus(keywords: list[str] | None, weights: dict[str, float] | None) -> float:
     if not keywords or not weights:
@@ -311,18 +320,29 @@ def search_transform_matches(
         return _trim_transform_results(list(best_by_key.values()), limit)
 
 
+    factorization_stop = None if deadline is None else lambda: time_fn() >= deadline
     try:
         for position, chain in _chains():
             if cursor.step(position, deadline, time_fn):
                 return finish()
             if any(not _allow_pair(t1, t2) for t1, t2 in zip(chain, chain[1:])):
                 continue
-            if len(chain) <= 2:
-                out = transformed(chain[0], position[1])
-                transformed_terms = chain[1].apply(out) if len(chain) == 2 and out else out
-                desc = " ∘ ".join(t.name for t in chain)
-            else:
-                transformed_terms, desc = apply_chain(query.terms, chain)
+            token = _factorization_stop.set(factorization_stop)
+            try:
+                if len(chain) <= 2:
+                    out = transformed(chain[0], position[1])
+                    transformed_terms = chain[1].apply(out) if len(chain) == 2 and out else out
+                    desc = " ∘ ".join(t.name for t in chain)
+                else:
+                    transformed_terms, desc = apply_chain(query.terms, chain)
+            except _FactorizationSkipped:
+                cursor.work += 1
+                continue
+            except _TransformDeadlineReached:
+                cursor.paused = True
+                return finish()
+            finally:
+                _factorization_stop.reset(token)
             one_steps_done = len(chain) > 1 or position[1] == len(transforms) - 1
             if len(transformed_terms) < query.min_match_length:
                 continue

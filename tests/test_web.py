@@ -116,7 +116,7 @@ class _Process:
         return self.returncode
 
     def terminate(self):
-        self.wait()
+        self.wait(timeout=0)
 
     def kill(self):
         self.returncode = -signal.SIGKILL
@@ -278,7 +278,7 @@ def test_delete_cancels_running_job_and_keeps_output(monkeypatch):
     monkeypatch.setattr(web.os, "killpg", lambda pid, sig: signals.append((pid, sig)))
     manager = web.JobManager()
     handler = web.make_handler(manager)
-    _, _, body = _request(handler, "POST", "/api/jobs", {"command": "analyze", "args": ["1,2,3"]}, "application/json")
+    _, _, body = _request(handler, "POST", "/api/jobs", {"command": "status"}, "application/json")
     job_id = json.loads(body)["id"]
     assert started.wait(1)
 
@@ -291,6 +291,51 @@ def test_delete_cancels_running_job_and_keeps_output(monkeypatch):
     assert manager.list()["active_job_id"] is None
     if web.os.name != "nt":
         assert signals == [(process.pid, signal.SIGTERM)]
+
+
+@pytest.mark.skipif(web.os.name == "nt", reason="terminating the Analyze supervisor uses POSIX signals")
+def test_analyze_cancel_grace_keeps_partial_json(monkeypatch, tmp_path):
+    ready = tmp_path / "running"
+    partial = {"query": [1, 2, 3], "diagnostics": {"stop_reason": "cancelled", "stopped_stage": "transform"}}
+    script = """
+import signal
+import sys
+import time
+from pathlib import Path
+
+def finish(*_):
+    time.sleep(1.1)
+    print(sys.argv[2], flush=True)
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, finish)
+Path(sys.argv[1]).touch()
+time.sleep(20)
+"""
+    popen = web.subprocess.Popen
+    monkeypatch.setattr(web.subprocess, "Popen", lambda _argv, **kwargs: popen(
+        [sys.executable, "-c", script, str(ready), json.dumps(partial)], **kwargs,
+    ))
+    monkeypatch.setattr(web.os, "killpg", lambda *_: pytest.fail("graceful stop signaled the whole process group"))
+    manager = web.JobManager(investigations_path=tmp_path / "investigations.sqlite3")
+    handler = web.make_handler(manager)
+    job_id = manager.start("analyze", ["--max", "--", "1,2,3"])["id"]
+    try:
+        deadline = time.monotonic() + 2
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert ready.exists()
+        status, _, body = _request(handler, "DELETE", f"/api/jobs/{job_id}")
+        job = json.loads(body)
+        assert status == 200
+        assert job["status"] == "cancelled"
+        assert job["cancel_requested"]
+        assert job["output"] == partial
+        status, _, body = _request(handler, "POST", "/api/investigations", {"job_id": job_id}, "application/json")
+        assert status == 201
+        assert json.loads(body)["runs"][0]["term_count"] == 3
+    finally:
+        manager.close()
 
 
 def test_cancel_during_process_spawn_stops_the_child(monkeypatch):

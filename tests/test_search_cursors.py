@@ -172,3 +172,56 @@ def test_similarity_resume_keeps_top_k_and_a_cumulative_candidate_limit(db):
         pytest.fail("similarity cursor failed to advance")
     assert row["checks"] == 4
     assert [c.to_dict() for c in result] == [c.to_dict() for c in expected]
+
+
+def test_analysis_refinement_shares_transform_time_cap_and_streams_hits(db):
+    from oeis_matcher.analysis import AnalysisOptions, run_analysis
+
+    query = parse_query("1,2,3,4,5")
+    elapsed = 0.0
+    caps = []
+    events = []
+    transform_match = search_transform_matches(query, db, transforms=[make_scale(1)])[0]
+
+    def run_transforms(cap, callback, cursor, time_fn):
+        nonlocal elapsed
+        caps.append(cap)
+        elapsed += cap
+        cursor.paused = len(caps) == 1
+        if not cursor.paused:
+            callback(transform_match)
+            return [transform_match]
+        return []
+
+    result = run_analysis(
+        query, db,
+        AnalysisOptions(preset="deep", transform_max_time=8, total_max_time=40,
+                        combo_limit=1, exclude_exact_from_derived=False),
+        transform_runner=run_transforms, time_fn=lambda: elapsed, on_event=events.append,
+    )
+    assert caps == [5, 3]
+    assert result.transform_matches == [transform_match]
+    assert any(event.kind == "match" and event.stage == "transform" and event.value == transform_match
+               for event in events)
+    assert not result.diagnostics.get("time_budget_exhausted")
+
+
+def test_analysis_remembers_expired_search_budget_during_finalization(db, monkeypatch):
+    from oeis_matcher import analysis
+
+    elapsed = 0.0
+
+    def exact(*args, deadline_s, **kwargs):
+        nonlocal elapsed
+        elapsed = deadline_s
+        return []
+
+    monkeypatch.setattr(analysis, "match_exact_db", exact)
+    result = analysis.run_analysis(
+        parse_query("1,2,3,4,5"), db,
+        analysis.AnalysisOptions(total_max_time=2, transform_limit=0),
+        time_fn=lambda: elapsed,
+    )
+    assert elapsed == 1.9
+    assert result.diagnostics["time_budget_exhausted"]
+    assert result.diagnostics["stop_reason"] == "time_limit"

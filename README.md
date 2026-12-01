@@ -368,6 +368,10 @@ oeis analyze "5,17,103,1011,10042" --deep --time-cap 120
 
 `--time-cap` is the top-level wall-time cap for `tsearch` and for the full `combo`/`analyze` pipelines.
 
+For **Analyze**, Max stops the search after 3,600 seconds by default. A shorter `--time-cap` (the web form’s **Stop after** field), terminal Ctrl-C, or the web **Cancel** button returns findings collected so far. No checkpoint is needed to see them; use `--checkpoint` if you also want to resume. A cancelled CLI run still prints its report (`--json` included) and exits 130.
+
+If a transformed term is too expensive to factor within a bounded search, Analyze skips that chain rather than guessing its factors. The JSON count is `diagnostics.scheduling.factorization_skipped_chains`.
+
 Preset budgets are ceilings, not promises to consume the whole interval. A run can finish early; conversely, the exact set reached before a wall-time boundary can vary slightly by machine. See `docs/reproducibility.md` when results must be pinned exactly.
 
 ## Combination Search

@@ -49,6 +49,7 @@ def rank_candidates_for_query(
     time_fn: Callable[[], float] = time.perf_counter,
     candidate_limit: int | None = None,
     cursor: SearchCursor | None = None,
+    on_preview: Callable[[list[ScoredCandidate]], None] | None = None,
 ) -> list[ScoredCandidate]:
     """
     Rank by covered overlap and affine fit/prediction quality, then correlation and MSE.
@@ -88,7 +89,25 @@ def rank_candidates_for_query(
         heapq.heapify(heap)
         cursor.get_matches = lambda: ({"key": key, "candidate": cand.to_dict()} for key, cand in heap)
 
+    def ordered() -> list[ScoredCandidate]:
+        return [candidate for _, candidate in sorted(heap, key=lambda item: item[0], reverse=True)]
+
+    preview_pending = on_preview is not None and bool(heap)
+    preview_at = float("-inf")
+
+    def publish_if_due() -> None:
+        nonlocal preview_pending, preview_at
+        if on_preview is not None and preview_pending:
+            now = time_fn()
+            if now >= preview_at:
+                on_preview(ordered())
+                preview_pending = False
+                preview_at = now + 0.25
+
+    publish_if_due()
     for rec in seq_iter:
+        if preview_pending:
+            publish_if_due()
         if cursor is not None:
             if cursor.step((last_id,), deadline_s, time_fn, checked):
                 break
@@ -113,8 +132,15 @@ def rank_candidates_for_query(
         item = (key, cand)
         if len(heap) < top_k:
             heapq.heappush(heap, item)
-            continue
-        if item[0] > heap[0][0]:
+        elif item[0] > heap[0][0]:
             heapq.heapreplace(heap, item)
+        else:
+            continue
+        if on_preview is not None:
+            preview_pending = True
+            publish_if_due()
 
-    return [candidate for _, candidate in sorted(heap, key=lambda item: item[0], reverse=True)]
+    results = ordered()
+    if on_preview is not None and preview_pending:
+        on_preview(results)
+    return results

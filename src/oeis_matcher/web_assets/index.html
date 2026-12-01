@@ -81,7 +81,7 @@
               <div class="sequence-foot"><span class="term-count"></span><div class="samples"><button type="button" data-sample="1,1,2,3,5,8,13,21">Fibonacci</button><button type="button" data-sample="1,4,9,16,25,36,49">Squares</button><button type="button" data-sample="2,3,5,7,11,13,17,19">Primes</button></div></div>
             </div>
             <div class="run-row">
-              <fieldset class="preset"><legend>Search depth</legend><div><label><input type="radio" name="preset" value="fast"><span>Fast<small>≈10 sec</small></span></label><label><input type="radio" name="preset" value="deep" checked><span>Deep<small>≈2 min</small></span></label><label><input type="radio" name="preset" value="max"><span>Max</span></label></div></fieldset>
+              <fieldset class="preset"><legend>Search depth</legend><div><label><input type="radio" name="preset" value="fast"><span>Fast<small>≈10 sec</small></span></label><label><input type="radio" name="preset" value="deep" checked><span>Deep<small>≈2 min</small></span></label><label><input type="radio" name="preset" value="max"><span>Max<small>≤1 hr</small></span></label></div></fieldset>
               <label class="compact-field"><span>Stop after</span><span class="suffix"><input name="time_cap" data-flag="--time-cap" type="number" min="1" placeholder="Preset"><i>sec</i></span></label>
               <button class="run-button" type="submit"><span>Analyze</span><kbd>Ctrl ↵</kbd><i class="spinner" aria-hidden="true"></i></button>
             </div>
@@ -280,6 +280,7 @@
                 <button class="quiet-button" id="investigation-results" type="button">View run results</button>
               </div>
               <div id="investigation-terms"></div>
+              <p id="investigation-stop" class="warning-item" hidden></p>
               <details><summary>Options &amp; snapshot</summary><pre id="investigation-context"></pre></details>
               <details id="investigation-comparison" open hidden><summary>Comparison with previous run</summary><div id="investigation-previous"></div></details>
               <form id="investigation-extend">

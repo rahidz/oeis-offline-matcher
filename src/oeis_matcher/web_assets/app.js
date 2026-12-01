@@ -26,7 +26,7 @@
     ["results", "Trial results", "trial"]
   ];
   const state = {
-    activeJob: null, activeForm: null, pollTimer: null, lastJob: null,
+    activeJob: null, activeForm: null, cancellingJob: null, pollTimer: null, lastJob: null,
     investigation: null, investigationRun: null, investigationParent: null,
   };
 
@@ -169,9 +169,19 @@
 
   function showProgress(job) {
     $("#job-panel").hidden = false;
-    $("#cancel-job").disabled = false;
-    $("#job-detail").textContent = "";
     $("#job-title").textContent = `${job.command} is running…`;
+    if (job.cancel_requested || state.cancellingJob === job.id) {
+      showStopping();
+    } else {
+      $("#cancel-job").disabled = false;
+      const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(job.started_at || job.created_at)) / 1000));
+      $("#job-detail").textContent = `${elapsed}s elapsed`;
+    }
+  }
+
+  function showStopping() {
+    $("#cancel-job").disabled = true;
+    $("#job-detail").textContent = "Stopping…";
   }
 
   async function startJob(form, argsOverride = null) {
@@ -197,20 +207,21 @@
   }
 
   async function pollJob(id) {
+    if (state.activeJob !== id) return;
     clearTimeout(state.pollTimer);
     try {
       const job = await request(`/api/jobs/${encodeURIComponent(id)}`);
+      if (state.activeJob !== id) return;
       if (job.status === "running") {
-        if (!$("#cancel-job").disabled) {
-          const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(job.started_at || job.created_at)) / 1000));
-          $("#job-detail").textContent = `${elapsed}s elapsed`;
-        }
+        showProgress(job);
         state.pollTimer = window.setTimeout(() => pollJob(id), 650);
         return;
       }
       finishJob(job);
     } catch (error) {
+      if (state.activeJob !== id) return;
       state.activeJob = null;
+      state.cancellingJob = null;
       setFormRunning(state.activeForm, false);
       state.activeForm = null;
       $("#job-panel").hidden = true;
@@ -219,13 +230,13 @@
   }
 
   function finishJob(job) {
-    if (state.finishedJobId === job.id) return;
-    state.finishedJobId = job.id;
+    if (state.activeJob !== job.id) return;
     clearTimeout(state.pollTimer);
     $("#job-panel").hidden = true;
     setFormRunning(state.activeForm, false);
     state.activeForm = null;
     state.activeJob = null;
+    state.cancellingJob = null;
     if (job.investigation_id && !job.investigation_save_error && $("#view-investigations").classList.contains("active")) {
       if (!state.investigation || state.investigation.id === job.investigation_id) {
         openInvestigation(job.investigation_id, job.id).catch(error => toast(error.message, "error"));
@@ -235,8 +246,7 @@
       if (job.investigation_save_error) toast(`Run not saved: ${job.investigation_save_error}`, "error");
     }
     addHistory(job);
-    if (job.status === "cancelled") toast(`${job.command} was cancelled.`, "error");
-    else if (job.status === "failed") {
+    if (job.status === "failed") {
       const reported = job.output && typeof job.output === "object" ? job.output.refresh?.error || job.output.error : null;
       const message = typeof reported === "string" ? reported : reported?.message;
       toast(message || job.stderr?.trim() || `${job.command} failed.`, "error");
@@ -523,7 +533,7 @@
     return sections;
   }
 
-  function renderCards(output, exhausted) {
+  function renderCards(output, stopped) {
     const container = $("#result-cards");
     container.replaceChildren();
     const sections = resultSections(output);
@@ -535,7 +545,10 @@
       wildcard_query: "Fill unknown input terms to compare predictions.",
       time_budget_exhausted: "Time limit reached before finding a distinguishing term."
     }[output?.next_term?.status];
-    if (predictionStatus) container.append(node("p", "search-evidence", predictionStatus));
+    if (stopped) container.append(node("p", "warning-item", stopped));
+    if (predictionStatus && (!stopped || output?.next_term?.status !== "time_budget_exhausted")) {
+      container.append(node("p", "search-evidence", predictionStatus));
+    }
     if (output?.bfile_windows?.complete === false) container.append(node("p", "warning-item", `B-file windows: ${output.bfile_windows.reason}`));
     const searchPage = state.lastJob.command === "search" && Array.isArray(output?.results);
     if (searchPage) {
@@ -557,9 +570,6 @@
       container.append(paging);
       if (!count && !output.total) container.append(node("p", "warning-item", "No matches. Try fewer filters or a different term pattern."));
     }
-    if (exhausted && output?.next_term?.status !== "time_budget_exhausted") {
-      container.append(node("p", "warning-item", "Time limit reached."));
-    }
     let total = 0;
     sections.forEach(([title, rows, family]) => {
       const section = node("section", "result-section");
@@ -577,7 +587,9 @@
       if (text) empty.append(node("pre", "", text));
       else {
         const { command, status } = state.lastJob;
-        if (status === "completed" && (command in sequenceMinimum || command === "opportunities")) {
+        if (stopped) {
+          empty.append(node("strong", "", "No results before stopping"));
+        } else if (status === "completed" && (command in sequenceMinimum || command === "opportunities")) {
           empty.append(node("strong", "", "No results found"));
         }
         const cards = diagnosticCards(flattenScalars(output ?? {}));
@@ -621,15 +633,25 @@
     $("#diagnostic-cards").replaceChildren(...diagnosticCards(values));
   }
 
+  function stopMessage(job) {
+    const diagnostics = job.output?.diagnostics;
+    const reason = job.status === "cancelled" ? "Cancelled"
+      : diagnostics?.stop_reason === "time_limit" || diagnostics?.timed_out || diagnostics?.time_budget_exhausted
+        ? "Time limit reached" : "";
+    const stage = diagnostics?.stopped_stage?.replaceAll("_", " ");
+    return reason && `${reason}${stage ? ` during ${stage}` : ""}.`;
+  }
+
   function showJobResult(job) {
     state.lastJob = job;
     const panel = $("#results");
     panel.hidden = false;
-    const exhausted = Boolean(job.output?.diagnostics?.timed_out || job.output?.diagnostics?.time_budget_exhausted);
-    $("#results-title").textContent = job.status === "completed" ? `${job.command}${exhausted ? " partial" : ""} results` : `${job.command} ${job.status}`;
-    $("#save-investigation").hidden = !(job.command === "analyze" && job.status === "completed" &&
+    const stopped = stopMessage(job);
+    const hasResults = job.status === "completed" || (job.status === "cancelled" && job.output_type === "json");
+    $("#results-title").textContent = hasResults ? `${job.command}${stopped ? " partial" : ""} results` : `${job.command} ${job.status}`;
+    $("#save-investigation").hidden = !(job.command === "analyze" && hasResults &&
       Array.isArray(job.output?.query) && (!job.investigation_id || job.investigation_save_error));
-    renderCards(job.output, exhausted);
+    renderCards(job.output, stopped);
     renderDiagnostics(job);
     const raw = outputText(job);
     $("#raw-output").textContent = `${raw || "(no stdout)"}${job.stderr ? `\n\nstderr:\n${job.stderr}` : ""}`;
@@ -738,6 +760,9 @@
     state.investigationParent = parent;
     $("#results").hidden = true;
     const query = job.output?.query;
+    const stopped = stopMessage(job);
+    $("#investigation-stop").hidden = !stopped;
+    $("#investigation-stop").textContent = stopped;
     $("#investigation-terms").textContent = query?.map(term => term ?? "?").join(", ") || "No query returned.";
     $("#investigation-context").textContent = JSON.stringify({
       arguments: job.effective_args, ...job.output?.diagnostics?.run_context,
@@ -994,15 +1019,20 @@
     if (button) copyText(button.dataset.copyText);
   });
   $("#cancel-job").addEventListener("click", async () => {
-    if (!state.activeJob) return;
+    const id = state.activeJob;
+    if (!id || state.cancellingJob === id) return;
+    state.cancellingJob = id;
+    showStopping();
     try {
-      const job = await request(`/api/jobs/${encodeURIComponent(state.activeJob)}`, { method: "DELETE" });
-      if (job.status === "running") {
-        $("#cancel-job").disabled = true;
-        $("#job-detail").textContent = "Stopping…";
-      } else finishJob(job);
+      const job = await request(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (job.status !== "running") finishJob(job);
+    } catch (error) {
+      if (state.activeJob !== id) return;
+      state.cancellingJob = null;
+      $("#cancel-job").disabled = false;
+      $("#job-detail").textContent = "Cancel request failed";
+      toast(error.message, "error");
     }
-    catch (error) { toast(error.message, "error"); }
   });
   function outputText(job) {
     return typeof job.output === "string" ? job.output : JSON.stringify(job.output, null, 2);
