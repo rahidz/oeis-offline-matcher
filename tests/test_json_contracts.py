@@ -121,3 +121,31 @@ def test_deep_allows_explicit_modclass_search(tmp_path: Path):
         "--triples", "0", "--similar", "0", "--json",
     )
     assert any(row["ids"] == ["A000040", "A000290"] for row in payload["modclass_combinations"])
+
+
+def test_transform_routes_survive_checkpoint_and_json(tmp_path: Path):
+    from oeis_matcher.cli import _matches_from_checkpoint, _matches_to_checkpoint
+    from oeis_matcher.models import SequenceQuery
+    from oeis_matcher.serialization import match_to_dict
+    from oeis_matcher.transform_search import search_transform_matches
+    from oeis_matcher.transforms import diff_k_transform, diff_transform
+
+    stripped = tmp_path / "stripped"
+    stripped.write_text("A007395 2,2,2,2,2,2,2,2\n")
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db)
+    hits = search_transform_matches(
+        SequenceQuery([n * n for n in range(10)]), db, limit=1,
+        transforms=[diff_transform(), diff_k_transform(2)], max_depth=2,
+    )
+    [match] = _matches_from_checkpoint(json.loads(json.dumps(_matches_to_checkpoint(hits))))
+    assert [match] == hits
+    row = match_to_dict(match, show_formula=False)
+    assert row["transform"] == "diff^2"
+    assert row["transform_steps"][0]["output_preview"] == [2] * 8
+    assert row["alternatives"][0]["transform"] == "diff ∘ diff"
+    assert "formula" not in row["alternatives"][0]
+    Draft202012Validator(_schema("analyze.schema.json")).evolve(schema={
+        "$defs": _schema("analyze.schema.json")["$defs"],
+        "$ref": "#/$defs/match",
+    }).validate(row)

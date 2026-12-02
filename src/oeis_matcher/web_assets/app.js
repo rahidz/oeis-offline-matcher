@@ -304,10 +304,17 @@
     const parts = [];
     if (evidence?.checked_terms != null) {
       const transformed = evidence.comparison_space === "transformed_query";
-      parts.push(`${evidence.checked_terms}/${evidence.query_terms} input terms ${transformed ? "constrained" : "checked"}`);
-      parts.push(transformed ? `${evidence.agreement} over ${evidence.compared_terms} transformed terms` : evidence.agreement);
-      if (evidence.query_start > 0) parts.push(`from input position ${evidence.query_start + 1}`);
-      if (evidence.first_disagreement != null) parts.push(`first disagreement at input position ${evidence.first_disagreement + 1}`);
+      const space = transformed ? "transformed" : "input";
+      if (transformed) {
+        const compared = evidence.compared_terms;
+        parts.push(evidence.agreement === "exact"
+          ? `${compared} transformed terms match exactly`
+          : `${evidence.agreement} over ${compared} transformed terms`);
+      } else {
+        parts.push(`${evidence.checked_terms}/${evidence.query_terms} input terms checked`, evidence.agreement);
+      }
+      if (evidence.query_start > 0) parts.push(`from ${space} position ${evidence.query_start + 1}`);
+      if (evidence.first_disagreement != null) parts.push(`first disagreement at ${space} position ${evidence.first_disagreement + 1}`);
     }
     if (validation?.holdout_terms > 0) {
       const passed = validation.holdout_passed ?? validation.holdout_matched;
@@ -315,6 +322,50 @@
       parts.push(`${passed}/${validation.holdout_terms} held-out predictions passed`);
     }
     return parts.join(" · ");
+  }
+
+  function appendTransformDetails(parent, row) {
+    if (row.transform_quality?.reason) {
+      parent.append(node("p", "result-evidence", row.transform_quality.reason));
+    }
+    if (!row.transform_steps?.length) return;
+    const details = node("details", "transform-details");
+    details.append(node("summary", "", "Transform steps"));
+    const steps = node("ol", "transform-list");
+    row.transform_steps.forEach(step => {
+      const item = node("li");
+      item.append(node("strong", "", step.description), ` · ${step.input_length} → ${step.output_length} terms`);
+      if (step.output_preview?.length) {
+        const suffix = step.output_preview.length < step.output_length ? ", …" : "";
+        item.append(node("div", "terms", step.output_preview.join(", ") + suffix));
+      }
+      if (step.reason && step.reason !== row.transform_quality?.reason) {
+        item.append(node("p", "result-evidence", step.reason));
+      }
+      steps.append(item);
+    });
+    details.append(steps);
+    parent.append(details);
+  }
+
+  function appendAlternativeRoutes(parent, { alternatives, omitted_alternatives: omitted }) {
+    if (!alternatives?.length) return;
+    const details = node("details", "transform-details");
+    const count = omitted ? `${alternatives.length} shown, ${omitted} omitted` : alternatives.length;
+    details.append(node("summary", "", `Alternative routes (${count})`));
+    details.addEventListener("toggle", () => {
+      const list = node("ol", "transform-list");
+      alternatives.forEach(route => {
+        const item = node("li");
+        item.append(node("p", "expression", route.explanation || route.transform_desc));
+        const evidence = [`${route.match_type} @ ${route.offset}`, evidenceSummary(route)];
+        item.append(node("p", "result-evidence", evidence.filter(Boolean).join(" · ")));
+        appendTransformDetails(item, route);
+        list.append(item);
+      });
+      details.append(list);
+    }, { once: true });
+    parent.append(details);
   }
 
   function makeResultCard(row, index, fallbackFamily) {
@@ -381,7 +432,8 @@
     }
     const expression = row.explanation || row.expression || row.symbolic || row.transform || row.transform_desc || row.evidence?.structure?.quasipolynomial?.formula;
     const shown = new Set([title.textContent]);
-    for (const [text, style] of [[expression, "expression"], [row.symbolic, "formula"], [!isSearch && row.formula, "formula"]]) {
+    const foldFormula = isSearch || family === "transform";
+    for (const [text, style] of [[expression, "expression"], [row.symbolic, "formula"], [!foldFormula && row.formula, "formula"]]) {
       if (text && !shown.has(text)) {
         main.append(node("p", style, text));
         shown.add(text);
@@ -428,8 +480,10 @@
       });
       main.append(list);
     }
+    appendTransformDetails(main, row);
+    appendAlternativeRoutes(main, row);
     appendDetails(main, {
-      formula: isSearch ? row.formula : null,
+      formula: foldFormula ? row.formula : null,
       full_terms: isSearch && terms?.length > 12 ? terms : null,
       evidence: row.evidence,
       validation: row.validation,
@@ -531,7 +585,8 @@
       const rows = output[key].filter(row => !seen.has(signature(row)));
       if (!rows.length) return;
       rows.forEach(row => seen.add(signature(row)));
-      sections.push([title, rows, key === "matches" && command === "tsearch" ? "transform" : family]);
+      const transformed = key === "matches" && command === "tsearch";
+      sections.push([transformed ? "Transform matches" : title, rows, transformed ? "transform" : family]);
     });
     if (output.regressions?.results?.length) sections.push(["Regression cases", output.regressions.results, "trial"]);
     if (output.random_trials?.results?.length) sections.push(["Random trials", output.random_trials.results, "trial"]);
@@ -577,16 +632,30 @@
       if (!count && !output.total) container.append(node("p", "warning-item", "No matches. Try fewer filters or a different term pattern."));
     }
     let total = 0;
+    const generic = [];
     sections.forEach(([title, rows, family]) => {
+      const prominent = rows.filter(row => {
+        if (row?.transform_quality?.kind !== "generic") return true;
+        generic.push(row);
+        return false;
+      });
+      if (!prominent.length) return;
       const section = node("section", "result-section");
-      section.append(node("h3", "", sections.length > 1 ? `${title} (${rows.length})` : title));
-      rows.forEach((row, index) => {
+      section.append(node("h3", "", sections.length > 1 ? `${title} (${prominent.length})` : title));
+      prominent.forEach((row, index) => {
         const safeRow = row && typeof row === "object" ? row : { title: displayValue(row) };
         section.append(makeResultCard(safeRow, family === "search" ? index + (output.offset || 0) : index, family));
         total += 1;
       });
       container.append(section);
     });
+    if (generic.length) {
+      const details = node("details", "result-section generic-results");
+      details.append(node("summary", "", `Generic consequences (${generic.length})`));
+      generic.forEach((row, index) => details.append(makeResultCard(row, index, "transform")));
+      container.append(details);
+      total += generic.length;
+    }
     if (!sections.length && !searchPage) {
       const empty = node("div", "empty-output");
       const text = typeof output === "string" ? output.trim() : "";

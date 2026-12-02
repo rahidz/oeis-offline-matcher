@@ -11,8 +11,9 @@ from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache
-from itertools import accumulate, pairwise
+from itertools import accumulate, groupby, pairwise
 from math import comb, gcd, lcm
+from operator import mul
 from pathlib import Path
 from random import Random
 from statistics import median
@@ -89,6 +90,32 @@ def binomial(values, sign=1):
     ]
 
 
+def euler(values, inverse=False):
+    """Canonical Euler product and its inverse by triangular factor removal."""
+    if not values or inverse and values[0] != 1:
+        return []
+    series = values.copy() if inverse else [1] + [0] * (len(values) - 1)
+    exponents = [0]
+    for step, exponent in enumerate(values[1:], 1):
+        if inverse:
+            exponent = series[step]
+            exponents.append(exponent)
+        power = exponent if inverse else -exponent
+        if not power:
+            continue
+        product = series.copy()
+        coeff = 1
+        for k in range(1, (len(series) - 1) // step + 1):
+            coeff = -(coeff * (power - k + 1) // k)
+            if not coeff:
+                break
+            shift = step * k
+            for i in range(len(series) - shift):
+                product[i + shift] += coeff * series[i]
+        series = product
+    return exponents if inverse else series
+
+
 def cases(terms):
     # Fixed generators, not selected for success. All indices are relative to the
     # first stored term, not the external OEIS offset.
@@ -153,8 +180,10 @@ def apply(op, values):
         return values
     if name == "partial_sum":
         return list(accumulate(values))
-    if name == "diff":
-        return [b - a for a, b in pairwise(values)]
+    if name == "diff" or name.startswith("diff^"):
+        for _ in range(1 if name == "diff" else int(name[5:])):
+            values = [b - a for a, b in pairwise(values)]
+        return values
     if name == "shift" and int(arg) > 0:
         return values[int(arg):]
     if name in {"scale", "affine"}:
@@ -164,6 +193,19 @@ def apply(op, values):
         return [(-1)**i * x for i, x in enumerate(values)]
     if name in {"binomial", "inv_binomial"}:
         return binomial(values, 1 if name == "binomial" else -1)
+    if name in {"euler_ogf", "inv_euler_ogf"}:
+        return euler(values, inverse=name == "inv_euler_ogf")
+    if name == "ratio_int":
+        pairs = list(pairwise(values))
+        return [b // a for a, b in pairs] if all(a and b % a == 0 for a, b in pairs) else []
+    if name == "abs":
+        return list(map(abs, values))
+    if name == "popcount":
+        return [x.bit_count() for x in values]
+    if name == "mod":
+        return [x % int(arg) for x in values]
+    if name == "rle_len":
+        return [sum(1 for _ in run) for _, run in groupby(values)]
     if name == "gcd_norm":
         return [x // (gcd(*values) or 1) for x in values]
     return None
@@ -185,8 +227,13 @@ def inverse_transform(desc, db_values, prefix):
         name, _, arg = op.removesuffix(")").partition("(")
         if name == "shift":
             db_values = known[:int(arg)] + db_values
-        elif name == "diff":
-            db_values = list(accumulate(db_values, initial=known[0]))
+        elif name == "diff" or name.startswith("diff^"):
+            starts = []
+            for _ in range(1 if name == "diff" else int(name[5:])):
+                starts.append(known[0])
+                known = apply("diff", known)
+            for initial in reversed(starts):
+                db_values = list(accumulate(db_values, initial=initial))
         elif name == "partial_sum":
             db_values = [db_values[0]] + [b - a for a, b in pairwise(db_values)]
         elif name == "gcd_norm":
@@ -194,10 +241,23 @@ def inverse_transform(desc, db_values, prefix):
             db_values = [x * gcd(*known) for x in db_values]
         elif name in {"scale", "affine"}:
             scale, offset = (list(map(int, arg.split(","))) + [0])[:2]
-            db_values = [Fraction(x - offset, scale) for x in db_values]
+            if any((x - offset) % scale for x in db_values):
+                return []
+            db_values = [(x - offset) // scale for x in db_values]
         elif name in {"binomial", "inv_binomial", "alt_sign"}:
             inv = {"binomial": "inv_binomial", "inv_binomial": "binomial", "alt_sign": "alt_sign"}
             db_values = apply(inv[name], db_values)
+        elif name == "euler_ogf":
+            db_values = euler(db_values, inverse=True)
+            if not db_values:
+                return []
+            db_values[0] = known[0]
+        elif name == "inv_euler_ogf":
+            db_values = euler(db_values)
+        elif name == "ratio_int":
+            db_values = list(accumulate(db_values, mul, initial=known[0]))
+            if not all(db_values[:-1]):
+                return []
         else:
             return []
     return db_values
@@ -345,7 +405,14 @@ def main():
     parser.add_argument("--db", type=Path, default=Path("data/processed/oeis.db"))
     parser.add_argument("--case", action="append", default=[], help="run only the named case (repeatable)")
     parser.add_argument("--json", type=Path, help="write raw case results to a JSON file")
+    parser.add_argument("--transform-quality", choices=("seeded", "catalog"),
+                        help="run the paired transform benchmark instead of the general blind benchmark")
     args = parser.parse_args()
+    if args.transform_quality:
+        from bench_transform_quality import run
+
+        run(args, parser)
+        return
     with closing(sqlite3.connect(f"{args.db.resolve().as_uri()}?mode=ro", uri=True)) as db:
         @cache
         def terms(id_):

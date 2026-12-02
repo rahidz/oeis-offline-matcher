@@ -18,16 +18,23 @@ def format_coefficient(value) -> str:
 
 
 def match_to_dict(match: Match, *, show_formula: bool = True) -> dict:
-    row = asdict(match)
-    if match.seq_offset is not None:
-        row["seq_offset"] = list(match.seq_offset)
-    if match.transform_desc:
-        row["transform"] = match.transform_desc
-    if match.snippet is not None:
-        row["terms"] = match.snippet
-    if not show_formula:
-        row.pop("formula", None)
-    return row
+    def publish(row: dict) -> dict:
+        if row["seq_offset"] is not None:
+            row["seq_offset"] = list(row["seq_offset"])
+        if row["transform_desc"]:
+            row["transform"] = row["transform_desc"]
+        if row["snippet"] is not None:
+            row["terms"] = row["snippet"]
+        if not show_formula:
+            row.pop("formula", None)
+        if routes := row.pop("alternatives"):
+            row["alternatives"] = [publish(route) for route in routes]
+        for key in ("transform_steps", "transform_quality", "omitted_alternatives"):
+            if not row[key]:
+                row.pop(key)
+        return row
+
+    return publish(asdict(match))
 
 
 def combination_to_dict(match: CombinationMatch) -> dict:

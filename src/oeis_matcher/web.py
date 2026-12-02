@@ -46,7 +46,7 @@ JOB_OPTIONS = {
     ),
     "affine": ("", "limit exclude-ids"),
     "tsearch": (
-        "subsequence show-formula allow-constant-transforms no-diff no-partial-sum no-abs no-gcd-norm",
+        "subsequence show-formula no-diff no-partial-sum no-abs no-gcd-norm",
         """time-cap limit max-depth scale-values beta-values shift-values decimate extra-transforms
         transform-min-score transform-max-complexity max-time variance-band growth-band exclude-ids show-terms""",
     ),

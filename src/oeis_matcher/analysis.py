@@ -760,6 +760,7 @@ def run_analysis(
             emit("stage_start", "next_term")
             result.next_term = recommend_continuations(
                 query.terms, db_path, exact_matches=result.exact_matches,
+                transform_matches=result.transform_matches,
                 combinations=[*combo_matches, *triple_matches], formulas=formulas,
                 quasipolynomial=quasipolynomial, affine_matches=affine_matches,
                 bfile_matches=(windows or {}).get("matches", []), extensions=result.bfile_extensions,

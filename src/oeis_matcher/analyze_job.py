@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager
 from .analysis import AnalysisEvent
 from .combination_search import merge_combination_families
 from .models import AnalysisResult, Match
+from .transform_search import _trim_transform_results
 
 
 def _clock():
@@ -118,8 +119,11 @@ def supervise_analysis(args, query, compute, on_event, cancelled):
             hit_key = key(hit)
             rows = [r for r in rows if key(r) != hit_key]
             rows.append(hit)
-            rows.sort(key=lambda m: m.score or 0.0, reverse=True)
-            rows = rows[:limits[event.stage]]
+            if event.stage == "transform":
+                rows = _trim_transform_results(rows, limits[event.stage])
+            else:
+                rows.sort(key=lambda m: m.score or 0.0, reverse=True)
+                rows = rows[:limits[event.stage]]
             if event.stage == "expanded_pair":
                 expanded = rows
             else:

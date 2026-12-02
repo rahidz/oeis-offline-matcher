@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from oeis_matcher import web
+from oeis_matcher.build_index import build_index
 
 
 class _UIParser(HTMLParser):
@@ -256,6 +257,41 @@ def test_job_start_poll_result_and_single_active(monkeypatch):
     assert calls[0][0] == [sys.executable, "-m", "oeis_matcher.cli", "analyze", "--fast", "--json", "--", "1,2,3"]
     status, _, body = _request(handler, "GET", f"/api/jobs/{job_id}")
     assert status == 200 and json.loads(body)["returncode"] == 0
+
+
+def test_transform_job_exposes_generic_trace_and_alternative_routes(tmp_path, monkeypatch):
+    stripped = tmp_path / "stripped.txt"
+    stripped.write_text(
+        "A000041 1,1,2,3,5,7,11,15,22,30,42,56\n"
+        "A007395 2,2,2,2,2,2,2,2,2,2,2,2\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db)
+    monkeypatch.setenv("OEIS_DB_PATH", str(db))
+    manager = web.JobManager(investigations_path=tmp_path / "investigations.sqlite3")
+    query = ",".join(str(n * n) for n in range(1, 13))
+    handler = web.make_handler(manager)
+    status, _, response = _request(handler, "POST", "/api/jobs", {
+        "command": "tsearch",
+        "args": ["--deep", "--max-depth=2", "--extra-transforms=diff2,rle,eulerogf", "--", query],
+    }, "application/json")
+    assert status == 202
+    job_id = json.loads(response)["id"]
+    _wait_for(manager, job_id, "completed")
+    status, _, response = _request(handler, "GET", f"/api/jobs/{job_id}")
+    job = json.loads(response)
+    assert status == 200 and not job["output_truncated"]
+    rows = {row["id"]: row for row in job["output"]["matches"]}
+    partition = rows["A000041"]
+    assert partition["transform_quality"]["kind"] == "generic"
+    assert partition["evidence"]["compared_terms"] == 12
+    assert [step["name"] for step in partition["transform_steps"]] == ["rle_len", "euler_ogf"]
+    assert set(partition["transform_steps"][0]["output_preview"]) == {1}
+    twos = rows["A007395"]
+    assert twos["transform_quality"]["kind"] == "informative"
+    paths = {row["transform_desc"] for row in [twos, *twos["alternatives"]]}
+    assert {"diff^2", "diff ∘ diff"} <= paths
 
 
 @pytest.mark.parametrize(

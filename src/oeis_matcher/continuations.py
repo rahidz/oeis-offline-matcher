@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 from functools import cache
-from itertools import takewhile
+from itertools import chain, takewhile
 from math import comb, isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from .combination_search import resolve_component_transforms
 from .models import CombinationMatch, Match
 from .storage import get_sequence_by_id
+from .transform_continuation import prepare_transform_continuation
 
 if TYPE_CHECKING:
     from .bfiles import LocalBFiles
@@ -25,6 +26,7 @@ def recommend_continuations(
     db_path: Path,
     *,
     exact_matches: Sequence[Match] = (),
+    transform_matches: Sequence[Match] = (),
     combinations: Sequence[CombinationMatch] = (),
     formulas: Sequence[dict] = (),
     quasipolynomial: dict | None = None,
@@ -69,7 +71,7 @@ def recommend_continuations(
     if not terms:
         return result
 
-    query = list(terms)
+    query = [term for term in terms if term is not None]
     size = len(query)
     candidates: dict[str, dict] = {}
     catalog_origins: dict[str, int] = {}
@@ -243,6 +245,20 @@ def recommend_continuations(
         label = quasipolynomial["formula"]
         add(f"formula:quasipolynomial:{label}", "quasipolynomial", label, predicted, "formula",
             start_index=index_origin)
+
+    alternatives = (route for match in transform_matches for route in match.alternatives)
+    for match in chain(transform_matches, alternatives):
+        if stopped():
+            break
+        plan = prepare_transform_continuation(match, query, size + horizon, should_stop=stopped)
+        if plan is None:
+            continue
+        values, source = raw_terms(match.id, plan.end)
+        if (prediction := plan.reconstruct(values, stopped)):
+            label = match.symbolic or f"{match.id} (stored offset {match.offset}; {match.transform_desc})"
+            add(f"transform:{match.id}+{match.offset}:{match.transform_desc}", "transform", label,
+                prediction[size:], source, oeis_id=match.id, offset=match.offset,
+                transform_desc=match.transform_desc)
 
     hypotheses.extend({"id": i, **row} for i, row in enumerate(candidates.values(), 1))
     comparable = unaffordable_split = False

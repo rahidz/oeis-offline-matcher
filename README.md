@@ -382,6 +382,29 @@ Max includes bounded Hankel and integral S-/J-fraction transforms. To try them w
 
 Preset budgets are ceilings, not promises to consume the whole interval. A run can finish early; conversely, the exact set reached before a wall-time boundary can vary slightly by machine. See `docs/reproducibility.md` when results must be pinned exactly.
 
+## Reading transform results
+
+A transform hit is an exact match in **transformed terms**, not a check of every
+original value. Expand **Transform steps** in the workbench to see intermediate
+values and what a step preserves. For example, run lengths of an
+adjacent-distinct input are all ones; applying the canonical Euler transform to
+them gives partition numbers. This route is shown under **Generic consequences**.
+A genuine Euler relationship through another route is still ranked normally.
+Low-cardinality results like bit-count parity and constant second differences
+are not excluded just for being simple.
+
+Results group routes by target and match type. The strongest route is shown
+first; **Alternative routes** retains other alignments and chains. JSON adds
+`transform_steps`, `transform_quality`, `alternatives`, and an omission count when
+a group hits its route cap. The transform result limit applies separately to
+ordinary and generic groups; the Python transform-search API accepts
+`limit=None` to remove those caps. Search depth and time budgets still apply.
+
+Analyze can propose next terms for supported reversible chains using visible
+seed terms and aligned catalog or local b-file terms. A lossy match can describe
+structure without being able to predict the original sequence. Rechecking a
+route on the original supplied terms is not an independent holdout.
+
 ## Combination Search
 
 ### Candidate-pool search (fast path)

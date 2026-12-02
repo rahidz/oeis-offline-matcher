@@ -38,7 +38,7 @@ from .serialization import SCHEMA_VERSION, combination_to_dict, format_coefficie
 from .ranking import rank_candidates_for_query
 from .candidates import get_candidate_bucket
 from .query import QueryParseError, parse_oeis_ids as _parse_oeis_ids, parse_query
-from .transform_search import search_transform_matches
+from .transform_search import is_generic_transform, search_transform_matches
 from .transforms import default_transforms
 from .sync import DEFAULT_NAMES_URL, DEFAULT_OEISDATA_REPO, DEFAULT_STRIPPED_URL, sync_data
 from .storage import ensure_db_indexes, get_sequence_by_id, iter_sequences
@@ -229,7 +229,7 @@ def _fmt_match_evidence(evidence: MatchEvidence | None) -> str:
     if evidence is None:
         return ""
     if evidence["comparison_space"] == "transformed_query":
-        out = f" {evidence['compared_terms']} transformed terms checked from {evidence['query_terms']} supplied"
+        out = f" {evidence['matched_terms']}/{evidence['compared_terms']} transformed terms"
     else:
         out = f" checked={evidence['checked_terms']}/{evidence['query_terms']}"
     out += f" {evidence['agreement']}"
@@ -241,6 +241,46 @@ def _fmt_match_evidence(evidence: MatchEvidence | None) -> str:
             f" (fit={evidence['fit_terms']})"
         )
     return out
+
+
+def _fmt_match_line(match: Match, *, show_formula: bool = False, transform: bool = False) -> str:
+    name = f" - {match.name}" if match.name else ""
+    snippet = f" terms={_fmt_terms(match.snippet, len(match.snippet))}" if match.snippet else ""
+    score = f" score={match.score:.2f}" if match.score is not None else ""
+    via = ""
+    if transform:
+        if match.transformed_terms:
+            snippet += f" transformed={_fmt_terms(match.transformed_terms, len(match.transformed_terms))}"
+        explanation = match.explanation or match.transform_desc
+        if explanation:
+            via = f" via {explanation}"
+        if match.symbolic:
+            via += f" [{match.symbolic}]"
+    formula = _fmt_formula(match.formula) if show_formula else ""
+    return (
+        f"  {match.id} [{match.match_type} @ {match.offset}] len={match.length}{_fmt_match_evidence(match.evidence)}"
+        f"{name}{via}{score}{snippet}{f' formula={formula}' if formula else ''}"
+    )
+
+
+def _print_transform_details(match: Match) -> None:
+    for step in match.transform_steps or ():
+        if reason := step.get("reason"):
+            print(f"    {step['description']}: {reason}")
+    for route in match.alternatives:
+        tag = " (generic)" if is_generic_transform(route) else ""
+        print(f"    Alternative @{route.offset}: {route.explanation or route.transform_desc}{tag}")
+    if match.omitted_alternatives:
+        print(f"    +{match.omitted_alternatives} more routes under the result limit")
+
+
+def _print_generic_transforms(matches: list[Match], *, show_formula: bool = False) -> None:
+    generic = [match for match in matches if is_generic_transform(match)]
+    if generic:
+        print("\nGeneric transform consequences:")
+        for match in generic:
+            print(_fmt_match_line(match, transform=True, show_formula=show_formula))
+            _print_transform_details(match)
 
 
 def _fmt_similarity_line(row: dict) -> str:
@@ -318,7 +358,7 @@ def _checkpoint_context(args, *, query_terms: list[int | None], db_path: Path) -
         arg_ctx[key] = _json_compatible(val)
     return {
         "cmd": "analyze",
-        "cursor_format": 2,
+        "cursor_format": 3,
         "query_terms": list(query_terms),
         "db": _db_marker(db_path),
         "count_limits": {
@@ -402,14 +442,21 @@ def _matches_to_checkpoint(matches: list) -> list[dict]:
 
 
 def _matches_from_checkpoint(rows: list[dict]) -> list:
+    def decode(row: dict) -> Match:
+        return Match(
+            **{
+                **row,
+                "seq_offset": tuple(row["seq_offset"]) if row.get("seq_offset") is not None else None,
+                "alternatives": tuple(decode(route) for route in row.get("alternatives", ())),
+            }
+        )
+
     out: list[Match] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         try:
-            if row.get("seq_offset") is not None:
-                row = {**row, "seq_offset": tuple(row["seq_offset"])}
-            out.append(Match(**row))
+            out.append(decode(row))
         except TypeError:
             continue
     return out
@@ -1211,25 +1258,6 @@ def _run_analyze_command(args, stop_requested) -> int:
         "options": {key: _json_compatible(value) for key, value in vars(args).items() if key != "sequence"},
     } if args.as_json else None
 
-    def format_match(match: Match, *, transform: bool = False) -> str:
-        name = f" - {match.name}" if match.name else ""
-        snippet = f" terms={','.join(str(term) for term in match.snippet)}" if match.snippet else ""
-        score = f" score={match.score:.2f}" if match.score is not None else ""
-        if transform:
-            if match.transformed_terms:
-                snippet += f" transformed={','.join(str(term) for term in match.transformed_terms)}"
-            explanation = match.explanation or match.transform_desc or ""
-            via = f" via {explanation}" if explanation else ""
-            if match.symbolic:
-                via += f" [{match.symbolic}]"
-        else:
-            via = ""
-        formula = _fmt_formula(match.formula) if args.show_formula else ""
-        return (
-            f"  {match.id} [{match.match_type} @ {match.offset}] len={match.length}{_fmt_match_evidence(match.evidence)}"
-            f"{name}{via}{score}{snippet}{f' formula={formula}' if formula else ''}"
-        )
-
     stream = bool(args.stream and not args.as_json)
     printed: dict[str, set[tuple]] = {}
     headings = {
@@ -1250,7 +1278,8 @@ def _run_analyze_command(args, stop_requested) -> int:
 
     def print_value(stage: str, value) -> None:
         if isinstance(value, Match):
-            print(format_match(value, transform=stage.startswith("transform")), flush=True)
+            if not is_generic_transform(value):
+                print(_fmt_match_line(value, transform=stage.startswith("transform"), show_formula=args.show_formula), flush=True)
         else:
             print(_fmt_combo_line(value, show_coeffs=stage in {"combination", "expanded_pair"}), flush=True)
 
@@ -1354,32 +1383,34 @@ def _run_analyze_command(args, stop_requested) -> int:
             for match in matches:
                 print(_fmt_combo_line(match, show_coeffs=coeffs))
 
-    if stream:
-        if result.diagnostics.get("time_budget_exhausted"):
-            print("\n(Time budget reached; stopping early.)", flush=True)
-        if result.ranked_explanations:
-            print("\nTop explanations:", flush=True)
-            for family, match in result.ranked_explanations:
-                line = format_match(match, transform=True) if family == "transform" else _fmt_combo_line(match, show_coeffs=family.startswith("linear"))
-                print(f"  [{family}] {line.strip()}", flush=True)
-    else:
-        if result.ranked_explanations:
-            print("Top explanations:")
-            for family, match in result.ranked_explanations:
-                line = format_match(match, transform=True) if family == "transform" else _fmt_combo_line(match, show_coeffs=family.startswith("linear"))
-                print(f"  [{family}] {line.strip()}")
+    if stream and result.diagnostics.get("time_budget_exhausted"):
+        print("\n(Time budget reached; stopping early.)", flush=True)
+    top = [
+        (family, match) for family, match in result.ranked_explanations or ()
+        if family != "transform" or not is_generic_transform(match)
+    ]
+    if top:
+        print("\nTop explanations:" if stream else "Top explanations:", flush=stream)
+        for family, match in top:
+            line = (_fmt_match_line(match, transform=True, show_formula=args.show_formula) if family == "transform"
+                    else _fmt_combo_line(match, show_coeffs=family.startswith("linear")))
+            print(f"  [{family}] {line.strip()}", flush=stream)
+        if not stream:
             print()
+    if not stream:
         if result.quasipolynomial:
             print(format_quasipolynomial(result.quasipolynomial))
         print("Exact matches:")
         for match in result.exact_matches:
-            print(format_match(match))
+            print(_fmt_match_line(match, show_formula=args.show_formula))
         if not result.exact_matches:
             print("  (none)")
         print("\nTransform matches:")
-        for match in result.transform_matches:
-            print(format_match(match, transform=True))
-        if not result.transform_matches:
+        informative = [match for match in result.transform_matches if not is_generic_transform(match)]
+        for match in informative:
+            print(_fmt_match_line(match, transform=True, show_formula=args.show_formula))
+            _print_transform_details(match)
+        if not informative:
             print("  (none)")
         if result.similarity:
             print("\nSimilarity candidates:")
@@ -1392,6 +1423,12 @@ def _run_analyze_command(args, stop_requested) -> int:
         print_combo_section("Convolution combination matches", result.convolution_combinations or [])
         if result.diagnostics.get("time_budget_exhausted"):
             print("\n(Time budget reached; stopping early.)")
+    if stream:
+        for match in result.transform_matches:
+            if not is_generic_transform(match) and (match.alternatives or match.omitted_alternatives):
+                print(f"\n{match.id} transform routes:")
+                _print_transform_details(match)
+    _print_generic_transforms(result.transform_matches, show_formula=args.show_formula)
     if cancelled:
         print("\n(Cancelled; showing results found so far.)")
     timings = result.diagnostics.get("timings_ms") or {}
@@ -1643,7 +1680,7 @@ def _main(argv=None):
     p_tsearch.add_argument("--growth-band", type=float, default=None, help="Growth-rate band for candidate filtering")
     p_tsearch.add_argument("--transform-min-score", type=float, default=None, help="Minimum score for transform matches")
     p_tsearch.add_argument("--transform-max-complexity", type=float, default=None, help="Maximum complexity for transform chains")
-    p_tsearch.add_argument("--allow-constant-transforms", action="store_true", help="Keep constant transform outputs (default: drop)")
+    p_tsearch.add_argument("--allow-constant-transforms", action="store_true", help="Legacy option; constant transform matches are now assessed by route.")
     p_tsearch.add_argument("--stream", action="store_true", help="Print matches as they are found (text mode only)")
     p_tsearch.add_argument("--no-stream", dest="stream", action="store_false", help="Disable streaming output (text mode).")
     p_tsearch.set_defaults(stream=False)
@@ -1913,7 +1950,7 @@ def _main(argv=None):
     p_analyze.add_argument("--transform-max-time", type=float, default=None, help="Max wall time (seconds) for transform search")
     p_analyze.add_argument("--transform-min-score", type=float, default=None, help="Minimum score for transform matches")
     p_analyze.add_argument("--transform-max-complexity", type=float, default=None, help="Maximum complexity for transform chains")
-    p_analyze.add_argument("--allow-constant-transforms", action="store_true", help="Keep constant transform outputs (default: drop)")
+    p_analyze.add_argument("--allow-constant-transforms", action="store_true", help="Legacy option; constant transform matches are now assessed by route.")
     p_analyze.add_argument("--checkpoint", default="", help="Path for saving analyze results and in-progress search positions")
     p_analyze.add_argument("--resume", action="store_true", help="Resume from --checkpoint when context is compatible")
     p_analyze.add_argument(
@@ -2646,35 +2683,15 @@ def _main(argv=None):
 
         transforms = _cli_transforms(args)
 
-        printed_transform: dict[tuple[str, str], tuple[str, float | None]] = {}
-        printed_transform_count = 0
+        printed_transform: dict[tuple[str, str], str] = {}
 
-        def _fmt_transform_line(m) -> str:
-            name = f" - {m.name}" if m.name else ""
-            snippet = ""
-            if m.snippet is not None:
-                snippet = " terms=" + ",".join(str(t) for t in m.snippet)
-            if m.transformed_terms is not None:
-                snippet += " transformed=" + ",".join(str(t) for t in m.transformed_terms)
-            expl = m.explanation or m.transform_desc or ""
-            tdesc = f" via {expl}" if expl else ""
-            if m.symbolic:
-                tdesc += f" [{m.symbolic}]"
-            score = f" score={m.score:.2f}" if m.score is not None else ""
-            formula_txt = _fmt_formula(m.formula) if args.show_formula else ""
-            formula_disp = f" formula={formula_txt}" if formula_txt else ""
-            return f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{_fmt_match_evidence(m.evidence)}{name}{tdesc}{score}{snippet}{formula_disp}"
-
-        def _on_transform_match(m) -> None:
-            nonlocal printed_transform_count
-            key = (m.id, m.match_type)
-            if key in printed_transform:
+        def _on_transform_match(match: Match) -> None:
+            key = (match.id, match.match_type)
+            if is_generic_transform(match) or key in printed_transform or len(printed_transform) >= args.limit:
                 return
-            if args.limit is not None and printed_transform_count >= int(args.limit):
-                return
-            printed_transform[key] = (m.transform_desc or "", m.score)
-            printed_transform_count += 1
-            print(_fmt_transform_line(m), flush=True)
+            line = _fmt_match_line(match, transform=True, show_formula=args.show_formula)
+            printed_transform[key] = line
+            print(line, flush=True)
 
         snip = _choose_snippet_len(query.terms, args.show_terms)
         if args.limit and args.limit > 0:
@@ -2710,35 +2727,18 @@ def _main(argv=None):
                 )
             )
             return 0
-        else:
-            if stream_text:
-                if not matches:
-                    print("  (none)", flush=True)
-                else:
-                    # Print any new/better final results not already streamed.
-                    for m in matches:
-                        key = (m.id, m.match_type)
-                        cur = (m.transform_desc or "", m.score)
-                        if printed_transform.get(key) != cur:
-                            print(_fmt_transform_line(m), flush=True)
-                return 0
-            if not matches:
-                print("No matches found.")
-            for m in matches:
-                name = f" - {m.name}" if m.name else ""
-                snippet = ""
-                if m.snippet is not None:
-                    snippet = " terms=" + ",".join(str(t) for t in m.snippet)
-                if m.transformed_terms is not None:
-                    snippet += " transformed=" + ",".join(str(t) for t in m.transformed_terms)
-                expl = m.explanation or m.transform_desc or ""
-                tdesc = f" via {expl}" if expl else ""
-                if m.symbolic:
-                    tdesc += f" [{m.symbolic}]"
-                formula_txt = _fmt_formula(m.formula) if args.show_formula else ""
-                formula_disp = f" formula={formula_txt}" if formula_txt else ""
-                print(f"{m.id} [{m.match_type} @ {m.offset}] len={m.length}{_fmt_match_evidence(m.evidence)}{name}{tdesc}{formula_disp}{snippet}")
-            return 0
+        if not matches:
+            print("  (none)" if stream_text else "No matches found.")
+        for match in matches:
+            if is_generic_transform(match):
+                continue
+            line = _fmt_match_line(match, transform=True, show_formula=args.show_formula)
+            key = (match.id, match.match_type)
+            if printed_transform.get(key) != line:
+                print(line)
+            _print_transform_details(match)
+        _print_generic_transforms(matches, show_formula=args.show_formula)
+        return 0
 
     if args.cmd == "combo":
         return _run_combo_command(args)

@@ -230,6 +230,11 @@ details summary { padding: 14px 24px; color: var(--teal); font-size: 12px; font-
 .formula { margin: 8px 0 0; color: var(--ink-soft); font: italic 12px/1.55 Georgia, Cambria, serif; }
 .meta { display: flex; flex-wrap: wrap; gap: 11px; margin-top: 8px; color: var(--muted); font-size: 10px; }
 .result-evidence { margin: 7px 0; color: var(--ink-soft); font-size: 13px; font-weight: 650; }
+.transform-details { margin-top: 9px; }
+.transform-details > summary, .generic-results > summary { padding: 9px 12px; }
+.transform-list { margin: 7px 0; padding-left: 22px; color: var(--ink-soft); font-size: 12px; }
+.transform-list > li { margin: 7px 0; }
+.generic-results > article { margin-top: 8px; }
 .prediction-groups { margin: 10px 0 0; padding-left: 18px; color: var(--ink-soft); font-size: 12px; overflow-wrap: anywhere; }
 .prediction-groups li + li { margin-top: 5px; }
 .terms { overflow: auto; margin-top: 9px; padding: 8px 10px; color: #425456; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: nowrap; background: #f1f1ea; border-radius: 6px; scrollbar-width: thin; }

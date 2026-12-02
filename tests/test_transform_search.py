@@ -14,13 +14,19 @@ from oeis_matcher.transforms import (
     abs_transform,
     cumulative_product_transform,
     default_transforms,
+    diff_k_transform,
     diff_transform,
+    euler_ogf_transform,
     hankel_transform,
     j_fraction_transform,
     make_affine,
     make_scale,
     make_shift,
+    mod_transform,
     omega_transform,
+    popcount_transform,
+    ratio_int_transform,
+    run_length_encode_transform,
     s_fraction_transform,
 )
 
@@ -227,7 +233,7 @@ def test_transform_extra_ops(tmp_path: Path):
     assert "A100103" in ids
 
 
-def test_cumprod_sparse_collapse_chain_is_dropped(tmp_path: Path):
+def test_cumprod_sparse_collapse_is_grouped(tmp_path: Path):
     stripped = tmp_path / "stripped.txt"
     names = tmp_path / "names.txt"
     stripped.write_text("A100110 1,0,0,0,0\n", encoding="utf-8")
@@ -246,10 +252,12 @@ def test_cumprod_sparse_collapse_chain_is_dropped(tmp_path: Path):
         limit=5,
         full_scan=True,
     )
-    assert matches == []
+    [hit] = matches
+    assert hit.transform_quality["kind"] == "generic"
+    assert "first zero" in hit.transform_quality["reason"]
 
 
-def test_zero_collapsing_chain_is_dropped(tmp_path: Path):
+def test_zero_collapsing_chain_is_grouped(tmp_path: Path):
     stripped = tmp_path / "stripped.txt"
     names = tmp_path / "names.txt"
     stripped.write_text(
@@ -285,7 +293,9 @@ def test_zero_collapsing_chain_is_dropped(tmp_path: Path):
         limit=5,
         full_scan=True,
     )
-    assert matches == []
+    [hit] = matches
+    assert hit.transform_quality["kind"] == "generic"
+    assert "first zero" in hit.transform_quality["reason"]
 
 
 def test_binomial_transform_hits_powers_of_two(tmp_path: Path):
@@ -349,84 +359,15 @@ def test_euler_transform_hits_omega_like(tmp_path: Path):
     ids = {m.id for m in matches}
     assert "A940001" in ids
 
-def test_constant_collapsing_chain_is_dropped(tmp_path: Path):
-    stripped = tmp_path / "stripped.txt"
-    names = tmp_path / "names.txt"
-    stripped.write_text(
-        "\n".join(
-            [
-                "A900010 2,2,2,2,2",
-                "A900011 3,4,5,6,7",
-            ]
-        ),
-        encoding="utf-8",
+@pytest.mark.parametrize("allow_constants", [False, True])
+def test_constant_affine_collapse_is_kept_as_generic(tmp_path, allow_constants):
+    db = _db_with_targets(tmp_path, [2] * 5)
+    [hit] = search_transform_matches(
+        parse_query("3,4,5,6"), db, transforms=[make_affine(0, 2)],
+        max_depth=1, allow_constant_outputs=allow_constants,
     )
-    names.write_text(
-        "\n".join(
-            [
-                "A900010 Constant twos",
-                "A900011 Sample linear",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    db = tmp_path / "oeis.db"
-    build_index(stripped, names, None, db, max_terms=10)
-
-    query = parse_query("3,4,5,6")
-    transforms = [make_affine(0, 2)]
-
-    matches = search_transform_matches(
-        query,
-        db,
-        max_depth=1,
-        transforms=transforms,
-        limit=5,
-        full_scan=True,
-    )
-    ids = [m.id for m in matches]
-    # Constant transform outputs are now filtered for non-constant queries
-    assert "A900010" not in ids
-
-
-def test_constant_outputs_can_be_opted_in(tmp_path: Path):
-    stripped = tmp_path / "stripped.txt"
-    names = tmp_path / "names.txt"
-    stripped.write_text(
-        "\n".join(
-            [
-                "A900010 2,2,2,2,2",
-                "A900011 3,4,5,6,7",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    names.write_text(
-        "\n".join(
-            [
-                "A900010 Constant twos",
-                "A900011 Sample linear",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    db = tmp_path / "oeis.db"
-    build_index(stripped, names, None, db, max_terms=10)
-
-    query = parse_query("3,4,5,6")
-    transforms = [make_affine(0, 2)]
-
-    matches = search_transform_matches(
-        query,
-        db,
-        max_depth=1,
-        transforms=transforms,
-        limit=5,
-        full_scan=True,
-        allow_constant_outputs=True,
-    )
-    ids = [m.id for m in matches]
-    assert "A900010" in ids
+    assert hit.transform_quality["kind"] == "generic"
+    assert "independent" in hit.transform_quality["reason"]
 
 
 def test_full_scan_prefers_best_scoring_match(tmp_path: Path):
@@ -497,123 +438,105 @@ def test_transform_search_respects_max_time(tmp_path: Path):
     assert len(matches) == 1
 
 
-def test_transform_search_deduplicates_same_transformed_terms(tmp_path: Path):
+def _db_with_targets(tmp_path, *targets):
     stripped = tmp_path / "stripped.txt"
-    names = tmp_path / "names.txt"
-    stripped.write_text("A920000 1,1,1,1\n", encoding="utf-8")
-    names.write_text("A920000 Ones\n", encoding="utf-8")
+    stripped.write_text("".join(
+        f"A123{i:03d} {','.join(map(str, terms))}\n" for i, terms in enumerate(targets)
+    ))
     db = tmp_path / "oeis.db"
-    build_index(stripped, names, None, db, max_terms=10)
+    build_index(stripped, None, None, db)
+    return db
 
-    query = parse_query("1,-1,1,-1")
-    transforms = [abs_transform(), make_scale(-1)]
 
-    matches = search_transform_matches(
-        query,
-        db,
-        max_depth=2,
-        transforms=transforms,
-        limit=5,
-        full_scan=True,
+def test_equivalent_outputs_share_one_lookup_but_keep_distinct_routes(tmp_path, monkeypatch):
+    from oeis_matcher.transform_search import DBExactMatcher
+
+    terms = [n.bit_count() % 2 for n in range(32)]
+    db = _db_with_targets(tmp_path, terms)
+    original = DBExactMatcher.match
+    lookups = []
+
+    def count_lookup(self, query, **kwargs):
+        lookups.append(query.terms)
+        return original(self, query, **kwargs)
+
+    monkeypatch.setattr(DBExactMatcher, "match", count_lookup)
+    query = parse_query(",".join(map(str, terms)))
+    mod, abs_ = mod_transform(2), abs_transform()
+    forward = search_transform_matches(query, db, transforms=[mod, abs_], max_depth=1)
+    backward = search_transform_matches(query, db, transforms=[abs_, mod], max_depth=1)
+    assert lookups == [terms, terms]
+    assert forward == backward
+    [hit] = forward
+    assert hit.transform_desc == "abs"
+    assert [(alt.transform_desc, alt.offset) for alt in hit.alternatives] == [("mod(2)", 0)]
+
+
+def test_rle_then_euler_is_generic_even_when_final_output_is_complex(tmp_path):
+    euler = euler_ogf_transform()
+    q = list(range(1, 38))
+    db = _db_with_targets(tmp_path, euler.apply([1] * len(q)), [1] * len(q))
+    query = parse_query(",".join(map(str, q)))
+    hits = search_transform_matches(
+        query, db, transforms=[run_length_encode_transform(), euler, diff_transform()],
+        max_depth=2, limit=None, full_scan=True,
     )
-    # abs(q) and scale(-1)->abs both collapse to constants; filtered for non-constant query
-    ids = [m.id for m in matches]
-    assert ids == []
+    hit = next(m for m in hits if m.id == "A123000")
+    assert hit.transform_desc == "diff ∘ euler_ogf"
+    assert hit.transform_quality["kind"] == "informative"
+    generic = next(route for route in hit.alternatives if route.transform_desc == "rle_len ∘ euler_ogf")
+    assert generic.transform_quality["kind"] == "generic"
+    assert "unequal neighbors" in generic.transform_quality["reason"]
+    assert generic.evidence["matched_terms"] == 37
+    assert [step["output_distinct"] for step in generic.transform_steps][0] == 1
+    assert generic.transform_steps[1]["output_distinct"] > 20
 
 
-def test_low_diversity_transforms_filtered(tmp_path: Path):
-    stripped = tmp_path / "stripped.txt"
-    names = tmp_path / "names.txt"
-    stripped.write_text(
-        "\n".join(
-            [
-                "A950000 0,1,2,3,4,5",
-            ]
-        ),
-        encoding="utf-8",
+def test_generic_groups_do_not_take_informative_slots(tmp_path):
+    q = list(range(1, 10))
+    db = _db_with_targets(tmp_path, [1] * len(q), [2 * n for n in q])
+    hits = search_transform_matches(
+        parse_query(",".join(map(str, q))), db,
+        transforms=[run_length_encode_transform(), make_scale(2)], max_depth=1, limit=1,
     )
-    names.write_text("A950000 Simple\n", encoding="utf-8")
-    db = tmp_path / "oeis.db"
-    build_index(stripped, names, None, db, max_terms=10)
+    assert [(m.id, m.transform_quality["kind"]) for m in hits] == [
+        ("A123001", "informative"), ("A123000", "generic"),
+    ]
 
-    query = parse_query("10,9,8,7,6")
-    from oeis_matcher.transforms import mod_transform
 
-    transforms = [mod_transform(2)]
-
-    matches = search_transform_matches(
-        query,
-        db,
-        max_depth=1,
-        transforms=transforms,
-        limit=5,
-        full_scan=True,
+@pytest.mark.parametrize("kind", ["thue-morse", "increasing-run-lengths", "second-difference", "double-ratio", "double-euler"])
+def test_low_diversity_and_repeated_transforms_are_meaningful(tmp_path, kind):
+    if kind == "thue-morse":
+        query = list(range(32))
+        expect = [n.bit_count() % 2 for n in query]
+        chain = [popcount_transform(), mod_transform(2)]
+    elif kind == "increasing-run-lengths":
+        expect = list(range(1, 9))
+        query = [10 - k for k in expect for _ in range(k)]
+        chain = [run_length_encode_transform()]
+    elif kind == "second-difference":
+        query = [k * k for k in range(10)]
+        expect = [2] * 8
+        chain = [diff_k_transform(2)]
+    elif kind == "double-ratio":
+        query = [2 ** (k * (k + 1) // 2) for k in range(10)]
+        expect = [2] * 8
+        chain = [ratio_int_transform()] * 2
+    else:
+        query = [0, 1, 0, 2, 1, 0, 3, 2]
+        euler = euler_ogf_transform()
+        expect = euler.apply(euler.apply(query))
+        chain = [euler] * 2
+    db = _db_with_targets(tmp_path, expect)
+    hits = search_transform_matches(
+        parse_query(",".join(map(str, query))), db,
+        transforms=list(dict.fromkeys(chain)), max_depth=len(chain), limit=None, full_scan=True,
     )
-    assert matches == []
-
-
-def test_transform_results_dedup_by_id(tmp_path: Path):
-    stripped = tmp_path / "stripped.txt"
-    names = tmp_path / "names.txt"
-    stripped.write_text(
-        "\n".join(
-            [
-                "A920000 2,4,6,8",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    names.write_text("A920000 Doubled naturals", encoding="utf-8")
-    db = tmp_path / "oeis.db"
-    build_index(stripped, names, None, db, max_terms=10)
-
-    query = parse_query("1,2,3,4")
-    transforms = [make_scale(2), make_affine(2, 0)]
-
-    matches = search_transform_matches(
-        query,
-        db,
-        max_depth=1,
-        transforms=transforms,
-        limit=5,
-        full_scan=True,
-    )
-
-    assert len(matches) == 1
-    assert matches[0].id == "A920000"
-
-
-def test_constant_outputs_filtered_for_nonconstant_query(tmp_path: Path):
-    stripped = tmp_path / "stripped.txt"
-    names = tmp_path / "names.txt"
-    stripped.write_text(
-        "\n".join(
-            [
-                "A930100 1,1,1,1,1",
-                "A930101 1,2,3,4,5",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    names.write_text("A930100 Ones\nA930101 Naturals\n", encoding="utf-8")
-    db = tmp_path / "oeis.db"
-    build_index(stripped, names, None, db, max_terms=10)
-
-    query = parse_query("1,2,3,4,5")
-    from oeis_matcher.transforms import run_length_encode_transform
-
-    transforms = [run_length_encode_transform()]
-
-    matches = search_transform_matches(
-        query,
-        db,
-        max_depth=1,
-        transforms=transforms,
-        limit=5,
-        full_scan=True,
-    )
-    ids = {m.id for m in matches}
-    assert "A930100" not in ids
+    [hit] = hits
+    assert hit.transform_desc == " ∘ ".join(t.name for t in chain)
+    assert hit.transform_quality["kind"] == "informative"
+    if kind == "second-difference":
+        assert "first 2 input terms" in hit.transform_steps[0]["reason"]
 
 
 def test_diff_chain_not_dropped_by_low_variance_guard(tmp_path: Path):

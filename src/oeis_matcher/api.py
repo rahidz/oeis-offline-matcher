@@ -83,7 +83,7 @@ def search_transforms(
     min_match_length: int = 3,
     allow_subsequence: bool = False,
     max_depth: int = 2,
-    limit: int = 20,
+    limit: int | None = 20,
     show_terms: int | None = None,
     max_time: float | None = None,
     min_score: float | None = None,

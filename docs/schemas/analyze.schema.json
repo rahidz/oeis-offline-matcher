@@ -168,9 +168,34 @@
         "symbolic_latex": { "type": ["string", "null"] },
         "formula": { "type": ["string", "null"] },
         "terms": { "type": "array", "items": { "type": "integer" } },
-        "transformed_terms": { "type": ["array", "null"], "items": { "type": "integer" } }
+        "transformed_terms": { "type": ["array", "null"], "items": { "type": "integer" } },
+        "transform_steps": { "type": "array", "items": { "$ref": "#/$defs/transformStep" } },
+        "transform_quality": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["informative", "generic"] },
+            "reason": { "type": "string" }
+          }
+        },
+        "alternatives": { "type": "array", "items": { "$ref": "#/$defs/match" } },
+        "omitted_alternatives": { "type": "integer", "minimum": 1 }
       },
       "additionalProperties": true
+    },
+    "transformStep": {
+      "type": "object",
+      "required": ["name", "description", "input_length", "output_length", "input_distinct", "output_distinct", "output_preview"],
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "input_length": { "type": "integer", "minimum": 1 },
+        "output_length": { "type": "integer", "minimum": 1 },
+        "input_distinct": { "type": "integer", "minimum": 1 },
+        "output_distinct": { "type": "integer", "minimum": 1 },
+        "output_preview": { "type": "array", "maxItems": 8, "items": { "type": ["integer", "string"] } },
+        "reason": { "type": "string" }
+      }
     },
     "similarity": {
       "type": "object",

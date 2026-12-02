@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Dict, Mapping, Sequence
 
 from .evidence import evidence_score
 from .models import CombinationMatch, Match
@@ -16,14 +16,14 @@ FAMILY_ORDER = (
 )
 
 
-def parse_family_quotas(text: str) -> Dict[str, int]:
+def parse_family_quotas(text: str) -> dict[str, int]:
     """
     Parse "family=quota" pairs from a comma-separated string.
 
     Unknown families and malformed entries are ignored.
     """
     allowed = set(FAMILY_ORDER)
-    out: Dict[str, int] = {}
+    out: dict[str, int] = {}
     for chunk in (p.strip() for p in str(text or "").split(",")):
         if not chunk or "=" not in chunk:
             continue
@@ -138,6 +138,76 @@ def _to_entries(
     return out
 
 
+def _support_tier(e: _Entry) -> int:
+    m = e.payload
+    if m.evidence is not None and m.evidence["agreement"] == "disagreement":
+        return 2
+    if isinstance(m, Match) and m.transform_quality and m.transform_quality["kind"] == "generic":
+        return 1
+    return 0
+
+
+def _sort_key(e: _Entry) -> tuple:
+    return (-e.score, -e.length, e.stable)
+
+
+def _rank_tier(
+    staged: Mapping[str, Sequence[_Entry]],
+    quotas: Mapping[str, int],
+    limit: int,
+    diversity: bool,
+) -> tuple[list[tuple[str, _Entry]], int]:
+    ptr = {fam: 0 for fam in staged}
+    selected_counts = {fam: 0 for fam in staged}
+    chosen: list[tuple[str, _Entry]] = []
+    seen: set[tuple] = set()
+    dedupe_dropped = 0
+
+    # Family quotas preserve diversity only among candidates of this support tier.
+    while len(chosen) < limit:
+        fam_order = sorted(
+            (
+                fam
+                for fam in staged
+                if selected_counts[fam] < quotas[fam] and ptr[fam] < len(staged[fam])
+            ),
+            key=lambda fam: -staged[fam][ptr[fam]].score,
+        )
+        if not fam_order:
+            break
+        for fam in fam_order:
+            if len(chosen) >= limit:
+                break
+            arr = staged[fam]
+            while ptr[fam] < len(arr):
+                cand = arr[ptr[fam]]
+                ptr[fam] += 1
+                if diversity and cand.dedupe_key in seen:
+                    dedupe_dropped += 1
+                    continue
+                if diversity:
+                    seen.add(cand.dedupe_key)
+                chosen.append((fam, cand))
+                selected_counts[fam] += 1
+                break
+
+    # Fill the rest of this tier by evidence-weighted score.
+    if len(chosen) < limit:
+        leftovers = [(fam, e) for fam, arr in staged.items() for e in arr[ptr[fam]:]]
+        leftovers.sort(key=lambda it: _sort_key(it[1]) + (it[0],))
+        for fam, cand in leftovers:
+            if len(chosen) >= limit:
+                break
+            if diversity and cand.dedupe_key in seen:
+                dedupe_dropped += 1
+                continue
+            if diversity:
+                seen.add(cand.dedupe_key)
+            chosen.append((fam, cand))
+
+    return chosen, dedupe_dropped
+
+
 def rerank_explanations(
     *,
     transform_matches: Sequence[Match],
@@ -150,9 +220,8 @@ def rerank_explanations(
     """
     Build a ranked explanation list across transform + combination families.
 
-    Ranking has two phases:
-    1) Per-family quota pass (fairness/diversity).
-    2) Global score fill for remaining slots.
+    Within each support tier, apply family quotas and then fill by score.
+    Generic and contradicted candidates cannot displace better-supported ones.
     """
     raw = _to_entries(transform_matches=transform_matches, family_matches=family_matches)
     if not raw:
@@ -167,106 +236,50 @@ def rerank_explanations(
         }
 
     input_counts = {fam: len(v) for fam, v in raw.items()}
-    staged: dict[str, list[_Entry]] = {}
+    tiers: dict[int, dict[str, list[_Entry]]] = {}
+    post_dedupe_counts: dict[str, int] = {}
     dedupe_dropped = 0
-
-    def _sort_key(e: _Entry) -> tuple:
-        return (-e.score, -e.length, e.stable)
 
     families = dict.fromkeys((*FAMILY_ORDER, *raw))
     for fam in families:
         if fam not in raw:
             continue
-        arr_sorted = sorted(raw[fam], key=_sort_key)
-        if not diversity:
-            staged[fam] = arr_sorted
-            continue
-        seen_local: set[tuple] = set()
-        uniq: list[_Entry] = []
-        for e in arr_sorted:
-            if e.dedupe_key in seen_local:
-                dedupe_dropped += 1
-                continue
-            seen_local.add(e.dedupe_key)
-            uniq.append(e)
-        staged[fam] = uniq
+        seen_local: set[tuple[int, tuple]] = set()
+        post_dedupe_counts[fam] = 0
+        for e in sorted(raw[fam], key=_sort_key):
+            tier = _support_tier(e)
+            if diversity:
+                key = (tier, e.dedupe_key)
+                if key in seen_local:
+                    dedupe_dropped += 1
+                    continue
+                seen_local.add(key)
+            tiers.setdefault(tier, {}).setdefault(fam, []).append(e)
+            post_dedupe_counts[fam] += 1
 
-    total = sum(len(v) for v in staged.values())
+    total = sum(post_dedupe_counts.values())
     out_limit = total if (limit is None or int(limit) <= 0) else min(int(limit), total)
-    quota_map = {fam: max(0, int(default_quota)) for fam in staged}
+    quota_map = {fam: max(0, int(default_quota)) for fam in post_dedupe_counts}
     if quotas:
         for fam, q in quotas.items():
             if fam in quota_map:
                 quota_map[fam] = max(0, int(q))
 
-    ptr = {fam: 0 for fam in staged}
-    selected_counts = {fam: 0 for fam in staged}
-    chosen: list[tuple[str, _Entry]] = []
-    seen_global: set[tuple] = set()
-
-    # Phase 1: family-quota pass.
-    if any(q > 0 for q in quota_map.values()) and out_limit > 0:
-        while len(chosen) < out_limit:
-            fam_order = sorted(
-                (
-                    fam
-                    for fam in staged
-                    if selected_counts[fam] < quota_map.get(fam, 0) and ptr[fam] < len(staged[fam])
-                ),
-                key=lambda fam: -staged[fam][ptr[fam]].score,
-            )
-            if not fam_order:
-                break
-            progress = False
-            for fam in fam_order:
-                if len(chosen) >= out_limit:
-                    break
-                arr = staged[fam]
-                i = ptr[fam]
-                pick: _Entry | None = None
-                while i < len(arr):
-                    cand = arr[i]
-                    i += 1
-                    if diversity and cand.dedupe_key in seen_global:
-                        dedupe_dropped += 1
-                        continue
-                    pick = cand
-                    break
-                ptr[fam] = i
-                if pick is None:
-                    continue
-                if diversity:
-                    seen_global.add(pick.dedupe_key)
-                chosen.append((fam, pick))
-                selected_counts[fam] += 1
-                progress = True
-            if not progress:
-                break
-
-    # Phase 2: global fill.
-    if len(chosen) < out_limit:
-        leftovers: list[tuple[str, _Entry]] = []
-        for fam, arr in staged.items():
-            i = ptr[fam]
-            while i < len(arr):
-                leftovers.append((fam, arr[i]))
-                i += 1
-        leftovers.sort(key=lambda it: _sort_key(it[1]) + (it[0],))
-        for fam, cand in leftovers:
-            if len(chosen) >= out_limit:
-                break
-            if diversity and cand.dedupe_key in seen_global:
-                dedupe_dropped += 1
-                continue
-            if diversity:
-                seen_global.add(cand.dedupe_key)
-            chosen.append((fam, cand))
+    selected: list[tuple[str, Match | CombinationMatch]] = []
+    selected_counts = dict.fromkeys(quota_map, 0)
+    for tier in sorted(tiers):
+        remaining = out_limit - len(selected)
+        if not remaining:
+            break
+        chosen, dropped = _rank_tier(tiers[tier], quota_map, remaining, diversity)
+        dedupe_dropped += dropped
+        for fam, e in chosen:
+            selected.append((fam, e.payload))
             selected_counts[fam] += 1
 
-    selected = [(fam, e.payload) for fam, e in chosen]
     diag = {
         "input_counts": input_counts,
-        "post_dedupe_counts": {fam: len(v) for fam, v in staged.items()},
+        "post_dedupe_counts": post_dedupe_counts,
         "quotas": quota_map,
         "dedupe_dropped": dedupe_dropped,
         "selected_count": len(selected),

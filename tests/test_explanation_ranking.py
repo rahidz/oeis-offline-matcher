@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from oeis_matcher.evidence import exact_evidence
 from oeis_matcher.explanation_ranking import rerank_explanations
 from oeis_matcher.models import CombinationMatch, Match
 
@@ -81,6 +82,47 @@ def test_rerank_diversity_dedup_suppresses_near_duplicate_transforms():
     assert len(ranked_diverse) == 2
     assert len(ranked_plain) == 3
     assert diag_diverse["dedupe_dropped"] >= 1
+
+
+@pytest.mark.parametrize(("quota", "diversity"), [(1, True), (0, False)])
+def test_support_tiers_precede_quotas_and_score(quota, diversity):
+    first = _cm(5.0, "sum")
+    second = _cm(4.0, "another sum", ids=("A000040", "A000045"))
+    generic = replace(
+        _tm(100.0, "rle ∘ euler"),
+        transform_quality={"kind": "generic", "reason": "All adjacent terms differ"},
+    )
+    contradicted = replace(
+        _cm(200.0, "product"),
+        evidence={**exact_evidence(6, 6), "agreement": "disagreement", "matched_terms": 5},
+    )
+    inputs = {
+        "transform_matches": [generic],
+        "family_matches": {"linear_pair": [second, first], "pointwise": [contradicted]},
+        "default_quota": quota,
+        "diversity": diversity,
+    }
+    ranked, _ = rerank_explanations(**inputs, limit=2)
+    assert ranked == [("linear_pair", first), ("linear_pair", second)]
+    full, _ = rerank_explanations(**inputs)
+    assert full == [*ranked, ("transform", generic), ("pointwise", contradicted)]
+
+
+def test_transform_diversity_does_not_merge_different_support_tiers():
+    substantive = _tm(10.0, "mod(2)")
+    generic = replace(
+        _tm(100.0, "mod(3)"),
+        transform_quality={"kind": "generic", "reason": "Uniform residues"},
+    )
+    contradicted = replace(
+        generic,
+        evidence={**exact_evidence(6, 6), "agreement": "disagreement", "matched_terms": 5},
+    )
+    ranked, _ = rerank_explanations(
+        transform_matches=[contradicted, generic, substantive],
+        family_matches={},
+    )
+    assert [match for _, match in ranked] == [substantive, generic, contradicted]
 
 
 @pytest.mark.parametrize(

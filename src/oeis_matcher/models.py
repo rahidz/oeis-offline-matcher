@@ -54,6 +54,22 @@ class MatchEvidence(TypedDict):
     holdout_error: NotRequired[float]
 
 
+class TransformStep(TypedDict):
+    name: str
+    description: str
+    input_length: int
+    output_length: int
+    input_distinct: int
+    output_distinct: int
+    output_preview: list[int | str]
+    reason: NotRequired[str]
+
+
+class TransformQuality(TypedDict):
+    kind: Literal["informative", "generic"]
+    reason: NotRequired[str]
+
+
 @dataclass(frozen=True)
 class Match:
     id: str
@@ -74,6 +90,10 @@ class Match:
     symbolic: Optional[str] = None
     symbolic_latex: Optional[str] = None
     evidence: MatchEvidence | None = None
+    transform_steps: list[TransformStep] | None = None
+    transform_quality: TransformQuality | None = None
+    alternatives: tuple["Match", ...] = ()
+    omitted_alternatives: int = 0
 
 
 @dataclass(frozen=True)

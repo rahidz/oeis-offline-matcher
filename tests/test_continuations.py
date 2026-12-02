@@ -155,3 +155,35 @@ def test_file_timeout_does_not_abort_analysis(tmp_path):
     )
     assert result["status"] == "time_budget_exhausted"
     assert result["hypotheses"][0]["predictions"] == []
+
+
+def test_invertible_alternative_can_use_verified_bfile_tail(tmp_path):
+    from dataclasses import replace
+
+    from oeis_matcher.api import analyze_sequence
+    from oeis_matcher.bfiles import build_bfile_index
+
+    prefix = [8, 11, 18, 29, 42]
+    db = make_db(tmp_path, [8, 1, 3, 7, 11, 13], prefix + [55, 71])
+    root = tmp_path / "files"
+    path = root / bfile_relpath("A000001")
+    path.parent.mkdir(parents=True)
+    path.write_text("1 8\n2 1\n3 3\n4 7\n5 11\n6 13\n7 17\n8 19\n")
+    manifest = tmp_path / "bfiles.db"
+    build_bfile_index(root, manifest)
+    result = analyze_sequence(
+        prefix, db_path=db, allow_subsequence=True, transform_depth=1,
+        bfile_db=manifest, index_origin=11, prediction_horizon=2, as_dataclass=True,
+    )
+    [predicted] = [r for r in result.next_term["hypotheses"]
+                   if r.get("oeis_id") == "A000001" and r.get("transform_desc") == "diff"]
+    assert predicted["offset"] == 2
+    assert predicted["predictions"] == [59, 78]
+    assert predicted["source"] == "catalog+bfile"
+    assert result.next_term["recommendations"][0]["index"] == 16
+
+    candidate = next(hit for hit in result.transform_matches if hit.id == "A000001")
+    route = next(hit for hit in (candidate, *candidate.alternatives) if hit.transform_desc == "diff")
+    group = replace(route, transform_quality={"kind": "generic"}, alternatives=(route,))
+    [no_tail] = recommend_continuations(prefix, db, transform_matches=[group])["hypotheses"]
+    assert no_tail["source"] == "catalog" and no_tail["predictions"] == []
