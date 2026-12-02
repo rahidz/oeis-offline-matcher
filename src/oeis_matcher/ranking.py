@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from .matcher import candidate_sequences
 from .models import MatchEvidence, SequenceQuery, SequenceRecord
 from .search_cursor import SearchCursor
 from .similarity import affine_similarity
+from .storage import get_sequence_by_id
 
 
 @dataclass(frozen=True)
@@ -82,10 +84,13 @@ def rank_candidates_for_query(
     heap: list[tuple[tuple[float, int, float, float, int], ScoredCandidate]] = []
 
     if cursor is not None:
+        # Checkpoints store scores, not a second copy of catalog records.
         for item in cursor.matches:
             row = dict(item["candidate"])
-            record = SequenceRecord(id=row.pop("id"), name=row.pop("name"))
-            heap.append((tuple(item["key"]), ScoredCandidate(record=record, **row)))
+            record = get_sequence_by_id(db_path, row.pop("id"))
+            row.pop("name")
+            if record is not None:
+                heap.append((tuple(item["key"]), ScoredCandidate(record=record, **row)))
         heapq.heapify(heap)
         cursor.get_matches = lambda: ({"key": key, "candidate": cand.to_dict()} for key, cand in heap)
 
@@ -117,10 +122,8 @@ def rank_candidates_for_query(
             break
         if not rec.terms or (min_len and rec.length < min_len):
             continue
-        try:
-            corr_val, mse, a, b, evidence, quality = affine_similarity(q_terms, rec.terms)
-        except OverflowError:
-            # Extremely large magnitudes can overflow float ops; skip such candidates.
+        corr_val, mse, a, b, evidence, quality = affine_similarity(q_terms, rec.terms)
+        if not all(math.isfinite(value) for value in (mse, a, b)):
             continue
         if min_corr is not None and corr_val < min_corr:
             continue

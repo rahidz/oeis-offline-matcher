@@ -1,0 +1,194 @@
+{
+  "db": "data/processed/oeis.db",
+  "sequences": 401133,
+  "profile": {
+    "preset": "deep",
+    "exact_limit": 10,
+    "transform_limit": 40,
+    "full_transform_scan": false,
+    "similarity": 0,
+    "combo_max_checks": 200000,
+    "triple_candidates": 25,
+    "triple_max_checks": 300000,
+    "transform_args": {
+      "scale_values": [
+        -4,
+        -3,
+        -2,
+        -1,
+        2,
+        3,
+        4
+      ],
+      "beta_values": [
+        -1,
+        1
+      ],
+      "shift_values": [
+        1,
+        2
+      ],
+      "decimate_params": [],
+      "diff_orders": [
+        1
+      ],
+      "allow_cumprod": false,
+      "allow_reverse": false,
+      "allow_even_odd": false,
+      "moving_sum_windows": [],
+      "min_score": null,
+      "max_complexity": null,
+      "allow_alt_sign": true,
+      "allow_binomial": true,
+      "allow_inverse_binomial": true
+    },
+    "allow_subsequence": true,
+    "exact_max_time": 0.5,
+    "transform_max_time": 2.0,
+    "total_max_time": 12.0,
+    "combos": 10,
+    "triples": 5,
+    "modclass_limit": 5,
+    "pointwise_limit": 5,
+    "pointwise_ops": [
+      "mul",
+      "gcd",
+      "lcm"
+    ],
+    "convolution_limit": 5,
+    "convolution_ops": [
+      "cauchy",
+      "dirichlet"
+    ],
+    "combo_candidates": 60,
+    "combo_candidate_max_time": 1.0,
+    "combo_max_shift": 2,
+    "combo_max_time": 2.0,
+    "triple_max_time": 1.5,
+    "pointwise_max_time": 1.0,
+    "convolution_max_time": 1.0,
+    "modclass_max_time": 1.0,
+    "combo_expanded": true,
+    "combo_expanded_anchors": 300,
+    "combo_expanded_max_time": 2.0
+  },
+  "top": 5,
+  "holdout": 4,
+  "summary": {
+    "positives": 1,
+    "controls": 0,
+    "top_five_recovered": 0,
+    "top_five_predicted": 0,
+    "top_one_predicted": 0,
+    "controls_with_wrong_prediction": 0,
+    "first_useful_count": 0,
+    "median_first_useful_s": null,
+    "channels": {
+      "ranked": {
+        "recovery_rank": 0,
+        "correct_rank": 0
+      },
+      "exact": {
+        "recovery_rank": 0,
+        "correct_rank": 0
+      },
+      "affine": {
+        "recovery_rank": 0,
+        "correct_rank": 0
+      },
+      "formulas": {
+        "recovery_rank": 0,
+        "correct_rank": 0
+      },
+      "quasipolynomial": {
+        "recovery_rank": 0,
+        "correct_rank": 0
+      }
+    },
+    "native": {
+      "cases_with_correct_tail": 0,
+      "recommended_terms_checked": 0,
+      "recommendations_including_truth": 0
+    }
+  },
+  "cases": [
+    {
+      "name": "negative-window-totient",
+      "family": "affine",
+      "identity": [
+        "A000010",
+        11,
+        -23,
+        11
+      ],
+      "prefix": [
+        -81,
+        -265,
+        -127,
+        -173,
+        -173,
+        -357,
+        -127,
+        -403,
+        -173,
+        -265,
+        -219,
+        -495,
+        -173,
+        -449
+      ],
+      "withheld": [
+        -265,
+        -403,
+        -265,
+        -633
+      ],
+      "channels": {
+        "ranked": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "exact": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "affine": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "formulas": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        },
+        "quasipolynomial": {
+          "recovery_rank": null,
+          "correct_rank": null,
+          "wrong": 0,
+          "available": 0,
+          "returned": 0
+        }
+      },
+      "first_useful_s": null,
+      "first_useful_family": null,
+      "wall_s": 9.1563,
+      "native_prediction": {
+        "hypotheses": 0,
+        "full_tail_correct": 0,
+        "recommended_index": null,
+        "truth_in_recommendation": null
+      }
+    }
+  ]
+}

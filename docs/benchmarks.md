@@ -136,3 +136,69 @@ In the table, `n` is the zero-based position in the stored term list.
 | 2 × A000290(n) + A000217(n) | forecast only | recovered | 0.3 ms |
 
 Use `--case NAME` to replay an individual case. To compare an older revision on the same DB and queries, extract its `src` tree and set `PYTHONPATH` to that tree when invoking this script.
+
+### December 1: indexed Cauchy retry
+
+On the same 401,133-record snapshot, the original bucket-only search missed
+`Cauchy(A000108, A001006)`. With indexed deconvolution, the analyzer returned
+the generating pair at derived rank 1 and independently predicted all four
+withheld terms. The 60-record candidate bucket contained A000108 but not A001006.
+The index search also found two partners agreeing on all visible terms but not
+on the withheld tail.
+
+| Same machine and fixed profile | [Bucket only](../runs/neon-audit/cauchy-bucket-only.json) | [With index](../runs/neon-audit/cauchy-indexed.json) |
+| --- | ---: | ---: |
+| Generating identity rank | — | 1 |
+| Time to first correct prediction | — | 4.68 s |
+| End-to-end wall time (one run each) | 9.24 s | 9.32 s |
+| Convolution stage (10-run median, prebuilt candidate bucket) | 7.9 ms | 50.2 ms |
+
+Replay with `python scripts/bench_blind.py --case cauchy-catalan-motzkin`.
+The comparison bypassed indexed deconvolution for the baseline on the same code
+and profile. The new search is for coverage, not a speedup: it looks up partners
+across the full index, but needs an unshifted anchor with a nonzero first term
+in the candidate bucket or a bounded catalog shortlist.
+
+## Catalog snapshot and search (December 1)
+
+Rebuilt the 401,133-sequence November 8 snapshot in a temporary directory;
+the live DB was not modified. Both paths returned the same match totals.
+Five-query medians, comparing the original search to the rebuilt catalog:
+
+| Query | Matches | Before | After |
+| --- | ---: | ---: | ---: |
+| `A000045` | 1 | 0.52 ms | 0.42 ms |
+| `comment:polyomino` | 585 | 583 ms | 11.0 ms |
+| `prefix:0,1,1,2,3` | 408 | 581 ms | 4.20 ms |
+| `*` | 401,133 | 270 ms | 2.35 ms |
+
+The rebuild took 7m43s and peaked at 150 MiB RSS. The resulting snapshot was
+1.82 GiB without the optional affine index; the accent-folded trigram index
+accounted for 942 MiB and profiles/rank indexes for 345 MiB. The trigram index
+preserves literal substrings and punctuation rather than changing search to
+whole-word matching. [Raw timings and query plans](../runs/neon-audit/catalog.log);
+[replay script](../runs/neon-audit/catalog.py).
+
+### Neon audit: full blind replay
+
+Replayed the [20-case blind run](../runs/neon-audit/blind-final.json)
+on the same 401,133 catalog records with the wider affine signatures.
+The benchmark explicitly pins its original stage settings now that Python
+named presets apply CLI defaults.
+
+| Metric | November baseline | Audit replay |
+| --- | ---: | ---: |
+| Named generator in a channel's top five, with all four withheld terms correct | 4/15 | 7/15 |
+| Any channel's top five predict all four terms | 11/15 | 13/15 |
+| Any channel's first result predicts all four terms | 10/15 | 12/15 |
+| Controls with a wrong forecast | 1/5 | 1/5 |
+
+The shifted Catalan/Motzkin sum and the totient/divisor/sigma triple still had
+no correct forecast. The wrong forecast was again the hidden corruption that
+shared its entire visible prefix with the Fibonacci affine case.
+
+The [ranking ablation](../runs/neon-audit/rank-ablation-9511357.jsonl) on the
+pre-audit candidate pools found no top-five gain from dropping quotas,
+diversity or the transformed-coverage multiplier. Replay its
+[driver](../runs/neon-audit/rank-ablation.py) with `PYTHONPATH=.` from a
+checkout of `9511357` against the original snapshot.

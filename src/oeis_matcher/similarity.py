@@ -21,11 +21,40 @@ def _affine_stats(query: list[int], target: list[int]) -> tuple[int, int, int, i
 
 
 def _pearson(xx: int, yy: int, xy: int) -> float:
-    return math.sqrt(xy * xy / (xx * yy)) * (-1 if xy < 0 else 1) if xx and yy else 0.0
+    if not xx or not yy or not xy:
+        return 0.0
+    numer, denom = xy * xy, xx * yy
+    squared = numer / denom
+    # The square may underflow even when the correlation is representable.
+    if squared < 1e-308:
+        shift = (denom.bit_length() - numer.bit_length()) // 2
+        magnitude = math.ldexp(math.sqrt((numer << (2 * shift)) / denom), -shift) if shift <= 1075 else 0.0
+    else:
+        magnitude = math.sqrt(squared)
+    return -magnitude if xy < 0 else magnitude
+
+
+def _float_ratio(num: int, den: int) -> float:
+    try:
+        return num / den
+    except OverflowError:
+        return -math.inf if num < 0 else math.inf
 
 
 def _mse(n: int, xx: int, yy: int, xy: int) -> float:
-    return (yy * xx - xy * xy) / (n * n * xx) if xx else yy / (n * n)
+    return _float_ratio(yy * xx - xy * xy, n * n * xx) if xx else _float_ratio(yy, n * n)
+
+
+def variance(values: list[int]) -> float | None:
+    """Population variance for a heuristic; None if undefined or too large."""
+    n = len(values)
+    if n < 2:
+        return None
+    # Center on an integer anchor before squaring to preserve tiny differences
+    # between huge terms without multiplying thousands of unnecessary digits.
+    centered = [x - values[0] for x in values]
+    result = _float_ratio(n * sum(x * x for x in centered) - sum(centered) ** 2, n * n)
+    return result if math.isfinite(result) else None
 
 
 def correlation(x: list[int], y: list[int]) -> float:
@@ -40,7 +69,7 @@ def mse_after_scale_offset(query: list[int], target: list[int]) -> tuple[float, 
     if n == 0:
         return float("inf"), 0.0, 0.0
     a, b, den, xx, yy, xy = _affine_stats(query[:n], target[:n])
-    return _mse(n, xx, yy, xy), a / den, b / den
+    return _mse(n, xx, yy, xy), _float_ratio(a, den), _float_ratio(b, den)
 
 
 def _affine_errors(
@@ -63,8 +92,12 @@ def _affine_errors(
 def affine_similarity(
     query: list[int], target: list[int]
 ) -> tuple[float, float, float, float, MatchEvidence, float]:
-    """Nonempty overlap fit plus a separate prefix-fit/test on the last quarter."""
+    """Common-prefix fit plus a separate prefix-fit/test on the last quarter."""
     n = min(len(query), len(target))
+    if n == 0:
+        evidence = exact_evidence(len(query), 0, query_start=None)
+        evidence["agreement"] = "disagreement"
+        return 0.0, math.inf, 0.0, 0.0, evidence, 0.0
     q, t = query[:n], target[:n]
     a, b, den, xx, yy, xy = _affine_stats(q, t)
     matched, first_disagreement, error = _affine_errors(q, t, a, b, den)
@@ -83,7 +116,10 @@ def affine_similarity(
             holdout_error=held_out_error,
         )
         error = max(error, held_out_error)
-    return _pearson(xx, yy, xy), _mse(n, xx, yy, xy), a / den, b / den, evidence, (n / len(query)) * (1 - error)
+    return (
+        _pearson(xx, yy, xy), _mse(n, xx, yy, xy), _float_ratio(a, den), _float_ratio(b, den),
+        evidence, (n / len(query)) * (1 - error),
+    )
 
 
 def growth_rate(values: list[int]) -> float:
@@ -97,7 +133,7 @@ def growth_rate(values: list[int]) -> float:
         mag = abs(v)
         if mag == 0:
             continue
-        acc += math.log(mag + 1.0) / (idx + 1)
+        acc += math.log(mag + 1) / (idx + 1)
         count += 1
     if count == 0:
         return 0.0

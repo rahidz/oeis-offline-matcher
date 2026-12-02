@@ -12,7 +12,7 @@ class SequenceRecord:
     length: int = 0
     name: Optional[str] = None
     keywords: Optional[List[str]] = None
-    offset: Optional[tuple[int, int]] = None  # (offset_start, offset_second) from OEIS OFFSET
+    offset: Optional[tuple[int, int | None]] = None  # (offset_start, offset_second) from OEIS OFFSET
     formula: Optional[str] = None
     has_formula: Optional[bool] = None
     metadata: Optional[dict] = None
@@ -63,7 +63,7 @@ class Match:
     length: int
     snippet: Optional[list[int]] = None
     keywords: Optional[list[str]] = None
-    seq_offset: Optional[tuple[int, int]] = None
+    seq_offset: Optional[tuple[int, int | None]] = None
     formula: Optional[str] = None
     has_formula: Optional[bool] = None
     transformed_terms: Optional[list[int]] = None
@@ -91,6 +91,7 @@ class CombinationMatch:
     combined_terms: Optional[list[int]] = None
     candidate_provenance: Optional[tuple[tuple[str, ...], ...]] = None
     evidence: MatchEvidence | None = None
+    operator: str | None = None
 
 
 @dataclass

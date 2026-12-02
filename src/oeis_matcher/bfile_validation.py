@@ -10,6 +10,7 @@ from contextlib import closing
 from dataclasses import replace
 from fractions import Fraction
 from itertools import zip_longest
+from operator import mul
 from pathlib import Path
 
 from .bfiles import LocalBFiles, _read_only
@@ -113,6 +114,8 @@ def validate_combination(
     allowed = {t.name: t.func for t in resolve_component_transforms(("id", "diff", "partial_sum"))}
     if len(transforms) != len(match.ids) or any(t not in allowed for t in transforms):
         return None
+    if family == "modclass" and any(shift < 0 for shift in match.shifts):
+        return None  # A residue's initial negative catalog positions are unavailable.
     start = max(0, *(-shift for shift in match.shifts)) if family != "modclass" else 0
     components: list[list[int]] = []
     sources = []
@@ -140,24 +143,29 @@ def validate_combination(
             values.append(components[residue][index])
     elif family == "convolution":
         a, b = components
-        body = match.expression.removeprefix("a(n) = ")
+        op = match.operator
+        if op is None:  # Older checkpoints have only the display expression.
+            body = match.expression.removeprefix("a(n) = ")
+            op = "cauchy" if body.endswith(")_n") else "dirichlet" if " ⋆ " in body else None
+        if op not in {"cauchy", "dirichlet"}:
+            return None
         for i in range(min(len(a), len(b), width)):
             if bfiles.should_stop():
                 raise TimeoutError("b-file validation timed out")
-            if body.endswith(")_n"):
+            if op == "cauchy":
                 values.append(sum(a[k] * b[i - k] for k in range(i + 1)))
-            elif " ⋆ " in body:
+            else:
                 n = i + 1
                 values.append(sum(a[k - 1] * b[n // k - 1] for k in range(1, n + 1) if n % k == 0))
-            else:
-                return None
     elif family == "pointwise":
-        body = match.expression.removeprefix("a(n) = ")
-        op = math.gcd if body.startswith("gcd(") else math.lcm if body.startswith("lcm(") else None
-        for a, b in zip(*components):
-            if op is None and "*" not in body:
-                return None
-            values.append(op(a, b) if op else a * b)
+        op = match.operator
+        if op is None:
+            body = match.expression.removeprefix("a(n) = ")
+            op = "gcd" if body.startswith("gcd(") else "lcm" if body.startswith("lcm(") else "mul" if "*" in body else None
+        combine = {"gcd": math.gcd, "lcm": math.lcm, "mul": mul}.get(op)
+        if combine is None:
+            return None
+        values.extend(combine(a, b) for a, b in zip(*components))
     elif family in {"linear_pair", "linear_triple"}:
         for aligned in zip(*components):
             values.append(sum(c * x for c, x in zip(match.coeffs, aligned, strict=True)))
@@ -253,9 +261,11 @@ def extend_bfile_candidates(
             yield "direct", i, match
         if len(terms) <= min_match_length or (exact_limit is not None and len(exact) >= exact_limit):
             return
-        for seq_id in _short_catalog_candidates(db_path, terms, min_match_length, limit + len(exclude_ids), should_stop):
-            if seq_id in exclude_ids or should_stop():
-                continue
+        short_ids = [seq_id for seq_id in _short_catalog_candidates(
+            db_path, terms, min_match_length, limit + len(exclude_ids), should_stop,
+        ) if seq_id not in exclude_ids][:limit]
+        bfiles.prefetch_paths(short_ids)
+        for seq_id in short_ids:
             fetch(seq_id)
             record = cache[seq_id]
             if record is not None:
@@ -273,6 +283,13 @@ def extend_bfile_candidates(
     visited = 0
     bfiles.should_stop = should_stop
     try:
+        if should_stop():
+            return extensions
+        bfiles.prefetch_paths([
+            *(match.id for match in exact[:limit] if match.id not in exclude_ids),
+            *(seq_id for matches in families.values() for match in (matches or ())[:limit]
+              if not any(seq_id in exclude_ids for seq_id in match.ids) for seq_id in match.ids),
+        ])
         for batch in zip_longest(*groups):
             for candidate in batch:
                 if candidate is None:

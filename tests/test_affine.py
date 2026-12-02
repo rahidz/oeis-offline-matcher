@@ -53,12 +53,43 @@ def test_fibonacci_scaled_translated(catalog, count, width):
 
 def test_shifted_negative_rational_map(catalog):
     query = [1 - f for f in _fib(22)[3:]]
-    matches = affine.search_affine(catalog, query, exclude_ids=("A000045",))
+    matches = affine.search_affine(catalog, query, exclude_ids=("a000045",))
     assert len(matches) == 1
     hit = matches[0]
     assert (hit["id"], hit["shift"], hit["length"]) == ("A000046", 5, 19)
     assert (hit["scale"], hit["intercept"]) == ("-1/2", "3/2")
     assert hit["expression"] == "(-1/2)*A000046.terms[k+5] + 3/2"
+
+
+def test_affine_index_recovers_blind_totient_generator_at_shift_eleven(tmp_path):
+    from math import gcd
+
+    terms = [sum(gcd(n, i) == 1 for i in range(1, n + 1)) for n in range(1, 50)]
+    db = tmp_path / "totients.db"
+    init_db(db)
+    write_records([SequenceRecord("A000010", terms, len(terms))], db)
+    affine.build_affine_index(db)
+    query = [11 - 23 * t for t in terms[11:27]]
+    [match] = affine.search_affine(db, query)
+    assert (match["id"], match["shift"], match["scale"], match["intercept"]) == ("A000010", 11, -23, 11)
+    assert match["signature_length"] == 5
+    assert not affine.search_affine(db, query[:-1] + [query[-1] + 1])
+    [far] = affine.search_affine(db, [11 - 23 * t for t in terms[24:40]])
+    assert far["shift"] == 24
+
+
+def test_constant_initial_signature_can_use_a_later_window(tmp_path):
+    terms = [2] * 8 + [3, 7]
+    db = tmp_path / "plateau.db"
+    init_db(db)
+    write_records([SequenceRecord("A000001", terms, len(terms))], db)
+    # Historical exports can contain a trailing delimiter on the raw row.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE sequences SET terms = terms||','")
+    affine.build_affine_index(db)
+    [hit] = affine.search_affine(db, [1 - 3 * t for t in terms])
+    assert (hit["shift"], hit["scale"], hit["intercept"]) == (0, -3, 1)
+    assert (hit["signature_start"], hit["signature_length"], hit["evidence"]["holdout_matched"]) == (1, 8, 2)
 
 
 def test_digest_collisions_cannot_produce_false_matches(catalog, monkeypatch):
@@ -92,7 +123,7 @@ def test_invalidation_and_snapshot_rebuild(catalog, tmp_path):
     stripped = tmp_path / "stripped.txt"
     stripped.write_text("A000047 ," + ",".join(str(t) for t in terms) + ",\n")
     stats = build_index(stripped, None, None, catalog)
-    assert stats["affine_signatures"] == 18
+    assert stats["affine_signatures"] == 31
     assert affine.search_affine(catalog, query)[0]["id"] == "A000047"
     fresh = tmp_path / "fresh.db"
     assert "affine_signatures" not in build_index(stripped, None, None, fresh)
@@ -104,7 +135,7 @@ def test_affine_cli(catalog, capsys):
     assert main(["affine-index", *db, "--json"]) == 0
     stats = json.loads(capsys.readouterr().out)
     assert stats["signature_lengths"] == [5, 8, 16]
-    assert stats["max_shift"] == 5 and stats["signatures"] > 0
+    assert stats["max_shift"] == 24 and stats["signatures"] > 0
     query = ",".join(str(-11 - 37 * term) for term in _fib(18))
     assert main(["affine", *db, "--json", "--exclude-id", "A000046", "--", query]) == 0
     result = json.loads(capsys.readouterr().out)

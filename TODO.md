@@ -140,7 +140,7 @@ Complete this gate before declaring the feature-complete phases or milestones do
 - [x] Add optional wider prefilters for difficult sequences.
 - [x] Add pluggable candidate providers (exact/similarity/index-join/expanded).
 - [x] Track candidate provenance through scoring for explainability.
-- [x] Add an optional symbolic/numeric-discovery candidate provider (SymPy/Sage/GP-backed recurrence/OGF/closed-form guessers) and feed discovered candidates into ranking with provenance.
+- [x] Add an optional candidate provider that feeds recurrence and polynomial probes into ranking with provenance. Use native exact guessing, keep the legacy SymPy alias, and reserve discovery slots in capped buckets.
 
 ### 2.3 Parallel/distributed local execution
 
@@ -228,6 +228,7 @@ v1.0 decision: same-process threads regressed the representative workload and a 
 - [x] Extend promising candidates with local b-files and find whole windows deep inside them, checking repeated anchor occurrences.
 - [x] Repair SymPy closed-form substitution and use the guesser's one-based index.
 - [x] Report independent formulas with seeds, held-out predictions and continuations: rational ratios, polynomial-coefficient recurrences and eventual quasipolynomials.
+- [x] Extend formula discovery with exact Berlekamp–Massey, singular seeds and bounded initial exceptions, and modular screening for holonomic recurrences and quadratic/cubic algebraic OGFs.
 - [x] Surface specific contribution leads: unrecorded formulas, unexplained validated tails and missing relationship cross-references.
 - [x] Save complete investigations and compare new terms against saved explanations, retaining notes and ruled-out candidates.
 - [x] Resume within expensive stages and reserve wider search at max even after an early hit.

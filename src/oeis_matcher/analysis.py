@@ -4,13 +4,12 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 import time
 import math
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable
 
 from .candidates import CandidateBucket, get_candidate_bucket
 from .combination_search import (
     merge_combination_families,
     resolve_component_transforms,
-    search_convolution_two_sequence_combinations,
     search_mod_class_combinations,
     search_pointwise_two_sequence_combinations,
     search_pointwise_two_sequence_combinations_expanded,
@@ -19,6 +18,7 @@ from .combination_search import (
     search_two_sequence_combinations,
     search_two_sequence_combinations_expanded,
 )
+from .convolution_probe import search_convolutions
 from .evidence import exact_evidence
 from .explanation_ranking import rerank_explanations
 from .matcher import match_exact, match_exact_db
@@ -26,7 +26,7 @@ from .models import AnalysisResult, CombinationMatch, Match, SequenceQuery, Sequ
 from .quasipolynomial import detect_quasipolynomial
 from .ranking import rank_candidates_for_query
 from .search_cursor import SearchCursor
-from .similarity import growth_rate
+from .similarity import growth_rate, variance
 from .storage import iter_sequences
 
 
@@ -180,6 +180,7 @@ def run_analysis(
     cache_get: CacheGet | None = None,
     cache_put: CachePut | None = None,
     time_fn: Callable[[], float] = time.perf_counter,
+    deadline_s: float | None = None,
 ) -> AnalysisResult:
     db_path = Path(db_path)
     if not 0 <= options.prediction_horizon <= 64:
@@ -190,6 +191,10 @@ def run_analysis(
     if any(not math.isfinite(cost) or cost < 0 for cost in costs):
         raise ValueError("term costs must be finite and nonnegative")
     budget = _Budget(options.total_max_time, time_fn)
+    if deadline_s is not None:
+        remaining = max(0.0, deadline_s - budget.start)
+        budget.total = remaining if budget.total is None else min(budget.total, remaining)
+    final_total = budget.total
     # Leave time for checking candidates and comparing continuations after expensive searches.
     if budget.total is not None:
         budget.total -= min(1.0, max(0, budget.total) * 0.05)
@@ -341,7 +346,7 @@ def run_analysis(
         if options.exact_limit > 0:
             exact_matches = exact_matches[: options.exact_limit]
         fallback_used = bool(cached.get("fallback_used"))
-    else:
+    elif budget.available():
         deadline = stage_deadline(options.exact_max_time)
         exact_matches = match_exact_db(
             query,
@@ -393,6 +398,8 @@ def run_analysis(
         exact_complete = deadline is None or time_fn() < deadline
         if exact_complete:
             cache_put("exact", {"complete": True, "matches": exact_matches, "fallback_used": fallback_used})
+    else:
+        exact_matches, fallback_used = [], False
     timed("exact", started)
     emit("stage_end", "exact", exact_matches, cached=cached is not None)
 
@@ -509,7 +516,9 @@ def run_analysis(
             **kwargs,
         ))
         save_search(stage, cursor, matches, saveable)
-        return matches, not cursor.paused
+        # A hard check ceiling can leave a resumable cursor without preventing
+        # the independently budgeted expanded search from running.
+        return matches, not cursor.paused or cursor.check_limited
 
     modclass_matches = []
     if options.modclass_limit > 0:
@@ -622,9 +631,10 @@ def run_analysis(
             **regular_common, "ops": options.pointwise_ops, "max_shift": options.combo_max_shift,
             "max_shift_back": options.combo_max_shift_back,
         }),
-        "convolution": (search_convolution_two_sequence_combinations,
+        "convolution": (search_convolutions,
                         options.convolution_max_time if options.convolution_max_time is not None else options.combo_max_time, {
             **regular_common, "ops": options.convolution_ops, "max_length": options.convolution_max_length,
+            "db_path": db_path, "exclude_ids": exclude_ids,
         }),
         "triple": (search_three_sequence_combinations, options.triple_max_time, {
             **regular_common, "coeffs": options.combo_coeffs, "max_shift": options.combo_max_shift,
@@ -725,7 +735,7 @@ def run_analysis(
     # The search may have timed out even if its reserved finalization time
     # has not been consumed.
     search_budget_exhausted = budget.exhausted()
-    budget.total = options.total_max_time
+    budget.total = final_total
     if budget.available():
         from .bfiles import LocalBFiles
         from .continuations import recommend_continuations
@@ -736,11 +746,14 @@ def run_analysis(
         if bfile_db.is_file() or roots:
             from .bfile_validation import extend_bfile_candidates
 
+            extension_cap = 0.5
+            if options.prediction_horizon and (remaining := budget.remaining()) is not None:
+                extension_cap = min(extension_cap, remaining / 2)
             emit("stage_start", "bfile_extensions")
             result.bfile_extensions = extend_bfile_candidates(
                 result, db_path, bfiles=local, exact_limit=options.exact_limit, min_match_length=query.min_match_length,
                 next_terms=options.prediction_horizon, exclude_ids=explicit_excluded_ids,
-                deadline_s=stage_deadline(0.5), time_fn=time_fn,
+                deadline_s=stage_deadline(extension_cap), time_fn=time_fn,
             )
             emit("stage_end", "bfile_extensions", result.bfile_extensions)
         if options.prediction_horizon and budget.available():
@@ -797,12 +810,6 @@ def run_analysis(
     if options.collect_timings:
         timings["total_ms"] = 1000 * (time_fn() - budget.start)
     numeric_terms = [term for term in query.terms if term is not None]
-
-    def variance(values: Sequence[int]) -> float | None:
-        if len(values) < 2:
-            return None
-        mean = sum(values) / len(values)
-        return sum((value - mean) ** 2 for value in values) / len(values)
 
     diagnostics = {
         "query_length": len(query.terms),

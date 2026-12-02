@@ -6,11 +6,13 @@ import json
 import re
 import shlex
 import sqlite3
+import unicodedata
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
 from .affine import affine_key
+from .decimal_terms import format_decimal, parse_decimal
 from .interestingness import SCORING_VERSION, score_sequence
 
 RANKINGS = ("discovery", "notability", "balanced")
@@ -19,7 +21,43 @@ FIELDS = {"name": "s.name", "formula": "s.formula", "comment": "m.comments",
 NUMBER_LIST = re.compile(r"[+-]?\d+(?:[\s,]+(?:[+-]?\d+|\?))*|\?(?:[\s,]+(?:[+-]?\d+|\?))*")
 
 
-def _where(query: str) -> tuple[str, list]:
+_TEXT_INDEX_VERSION = 1
+
+
+def _fold(text: str | None) -> str:
+    if not text:
+        return ""
+    if text.isascii():
+        return text.lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", text).casefold()
+                   if not unicodedata.combining(c))
+
+
+def _tokens(query: str) -> list[str]:
+    # Keep shell-style phrases and escapes, but treat editorial apostrophes
+    # inside bare words (Euler's, Erdős') as literal text.
+    out = []
+    quote = ""
+    escaped = False
+    for i, ch in enumerate(query):
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+        elif ch == quote:
+            quote = ""
+        elif not quote and ch in ('"', "'"):
+            previous = query[i - 1] if i else " "
+            after_negation = previous == "-" and (i == 1 or query[i - 2].isspace())
+            if ch == "'" and not (previous.isspace() or previous == ":" or after_negation):
+                out.append("\\")
+            else:
+                quote = ch
+        out.append(ch)
+    return shlex.split("".join(out))
+
+
+def _where(query: str, *, fts: bool, prefix5: bool) -> tuple[str, list]:
     query = query.strip()
     if not query:
         raise ValueError("Enter a search query, or * to browse all sequences.")
@@ -27,7 +65,7 @@ def _where(query: str) -> tuple[str, list]:
         return "1", []
     if NUMBER_LIST.fullmatch(query):
         query = "terms:" + ",".join(query.replace(",", " ").split())
-    tokens = shlex.split(query)
+    tokens = _tokens(query)
     groups, clauses, params = [], [], []
     i = 0
     while i < len(tokens):
@@ -54,9 +92,22 @@ def _where(query: str) -> tuple[str, list]:
             value = token
             field = "id" if re.fullmatch(r"[aA]\d{6}", value) else "text"
         if field in FIELDS or field == "text":
-            columns = list(FIELDS.values()) + ["s.id"] if field == "text" else [FIELDS[field]]
-            clause = "(" + " OR ".join(f"instr(lower(coalesce({col},'')),?)>0" for col in columns) + ")"
-            params.extend([value.lower()] * len(columns))
+            value = _fold(value)
+            if not value:
+                clause = "0"
+            elif fts and len(value) >= 3 and "\x00" not in value:
+                # Trigram FTS preserves literal substrings, including punctuation
+                # and phrases crossing word boundaries. unicode61 would not.
+                column = "" if field == "text" else f"{field}:"
+                clause = (
+                    "s.id IN (SELECT i.id FROM search_text "
+                    "JOIN search_text_ids i ON i.docid=search_text.rowid WHERE search_text MATCH ?)"
+                )
+                params.append(f'{column}"' + value.replace('"', '""') + '"')
+            else:
+                columns = list(FIELDS.values()) + ["s.id"] if field == "text" else [FIELDS[field]]
+                clause = "(" + " OR ".join(f"instr(catalog_fold({col}),?)>0" for col in columns) + ")"
+                params.extend([value] * len(columns))
         elif field == "id":
             ids = value.upper().split(",")
             if not all(re.fullmatch(r"A\d{6}", item) for item in ids):
@@ -72,14 +123,33 @@ def _where(query: str) -> tuple[str, list]:
         elif field in {"terms", "prefix"}:
             if not NUMBER_LIST.fullmatch(value):
                 raise ValueError(f"{field}: expects comma-separated integers or ? wildcards.")
-            terms = [str(int(t)) if t != "?" else t for t in value.replace(",", " ").split()]
-            if "?" in terms:
-                pattern = ("^," if field == "prefix" else ",") + ",".join(r"-?\d+" if t == "?" else re.escape(t) for t in terms) + ","
+            terms = [format_decimal(parse_decimal(t)) if t != "?" else t for t in value.replace(",", " ").split()]
+            first = terms[:5]
+            if "?" in first:
+                first = first[:first.index("?")]
+            if field == "prefix" and prefix5 and first and not negate:
+                key = ",".join(first)
+                if len(first) == 5:
+                    prefix_clause = "s.prefix5=?"
+                    params.append(key)
+                else:
+                    prefix_clause = "(s.prefix5=? OR (s.prefix5>=? AND s.prefix5<?))"
+                    params.extend((key, key + ",", key + ",\uffff"))
+            else:
+                prefix_clause = ""
+            if prefix_clause and first == terms:
+                clause = prefix_clause
+            elif "?" in terms:
+                pattern = ("^," if field == "prefix" else ",") + ",".join(
+                    r"-?\d+" if t == "?" else re.escape(t) for t in terms
+                ) + ","
                 clause = "regexp(?, ','||s.terms||',')"
                 params.append(pattern)
             else:
                 clause = "instr(','||s.terms||',',?)" + ("=1" if field == "prefix" else ">0")
                 params.append("," + ",".join(terms) + ",")
+            if prefix_clause and clause != prefix_clause:
+                clause = f"{prefix_clause} AND {clause}"
         elif field in {"minterms", "maxterms"}:
             if not value.isdigit():
                 raise ValueError(f"{field}: expects a nonnegative integer.")
@@ -99,20 +169,27 @@ def _where(query: str) -> tuple[str, list]:
 def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    conn.create_function("catalog_fold", 1, _fold, deterministic=True)
     conn.create_function("regexp", 2, lambda pattern, text: bool(re.search(pattern, text)))
     return conn
 
 
-def _source(conn: sqlite3.Connection) -> tuple[str, bool]:
-    enriched = conn.execute("SELECT 1 FROM sqlite_master WHERE name='search_metadata' AND type='table'").fetchone() is not None
+def _catalog_tables(conn: sqlite3.Connection) -> set[str]:
+    return {name for (name,) in conn.execute(
+        "SELECT name FROM sqlite_schema WHERE name IN "
+        "('search_metadata','search_profiles','search_catalog_state','search_text') AND type='table'"
+    )}
+
+
+def _source(enriched: bool) -> str:
     if enriched:
-        return "sequences s LEFT JOIN search_metadata m ON m.id=s.id", True
-    return "sequences s LEFT JOIN (SELECT NULL id, NULL comments, NULL references_text, NULL links, NULL crossrefs, NULL inbound_links) m ON 0", False
+        return "sequences s LEFT JOIN search_metadata m ON m.id=s.id"
+    return "sequences s LEFT JOIN (SELECT NULL id, NULL comments, NULL references_text, NULL links, NULL crossrefs, NULL inbound_links) m ON 0"
 
 
 def _record(row: sqlite3.Row) -> dict:
     record = dict(row)
-    record["terms"] = [int(t) for t in record["terms"].split(",") if t]
+    record["terms"] = [parse_decimal(t) for t in record["terms"].split(",") if t]
     record["keywords"] = record["keywords"].split(",") if record["keywords"] is not None else None
     record["references"] = record.pop("references_text")
     return record
@@ -130,51 +207,105 @@ def _affine_key(terms: list[int]) -> tuple[int, ...] | None:
 def _affine_counts(conn: sqlite3.Connection) -> Counter:
     counts = Counter()
     for (text,) in conn.execute("SELECT terms FROM sequences"):
-        key = _affine_key([int(t) for t in text.split(",", 16)[:16] if t])
+        key = _affine_key([parse_decimal(t) for t in text.split(",", 16)[:16] if t])
         if key is not None:
             counts[key] += 1
     return counts
 
 
-def _score(record: dict, affine_counts: Counter) -> dict:
+def _score(record: dict, affine_counts: Counter | None) -> dict:
     key = _affine_key(record["terms"])
-    if key is not None:
+    if key is not None and affine_counts is not None:
         record["affine_prefix_relatives"] = affine_counts[key] - 1
         record["affine_prefix_terms"] = 16
     return score_sequence(record)
 
 
+def _build_text_index(conn: sqlite3.Connection, source: str) -> bool:
+    conn.execute("DROP TABLE IF EXISTS search_text")
+    conn.execute("DROP TABLE IF EXISTS search_text_ids")
+    fields = ",".join(FIELDS)
+    try:
+        conn.execute(f"""
+            CREATE VIRTUAL TABLE search_text USING fts5(
+                id, {fields}, tokenize='trigram case_sensitive 1', content='', columnsize=0
+            )
+        """)
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" in str(exc) or "no such tokenizer: trigram" in str(exc):
+            return False
+        raise
+    conn.execute("CREATE TABLE search_text_ids (docid INTEGER PRIMARY KEY, id TEXT NOT NULL)")
+    conn.execute("INSERT INTO search_text_ids SELECT rowid,id FROM sequences")
+    columns = ",".join(f"catalog_fold({col})" for col in FIELDS.values())
+    conn.execute(f"""
+        INSERT INTO search_text(rowid,id,{fields})
+        SELECT s.rowid,catalog_fold(s.id),{columns} FROM {source}
+    """)
+    return True
+
+
 def build_search_profiles(db_path: Path) -> dict:
-    """Explicit preprocessing; search itself never writes to the catalog."""
-    with closing(sqlite3.connect(db_path)) as conn:
+    """Precompute rankings and the literal substring index in one snapshot."""
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.row_factory = sqlite3.Row
-        source, enriched = _source(conn)
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            affine_counts = _affine_counts(conn)
-            conn.execute("CREATE TABLE IF NOT EXISTS search_profiles (id TEXT PRIMARY KEY, discovery REAL, notability REAL, balanced REAL, evidence TEXT, version TEXT)")
-            conn.execute("DELETE FROM search_profiles")
-            count = 0
-            batch = []
-            for row in conn.execute(f"SELECT {SELECT} FROM {source} ORDER BY s.id"):
-                scores = _score(_record(row), affine_counts)
-                batch.append((row["id"], *(scores[key] for key in RANKINGS), json.dumps(scores["evidence"], separators=(",", ":")), SCORING_VERSION))
-                count += 1
-                if len(batch) == 1000:
-                    conn.executemany("INSERT INTO search_profiles VALUES (?,?,?,?,?,?)", batch)
-                    batch.clear()
-            conn.executemany("INSERT INTO search_profiles VALUES (?,?,?,?,?,?)", batch)
-            for ranking in RANKINGS:
-                conn.execute(f"CREATE INDEX IF NOT EXISTS search_rank_{ranking} ON search_profiles({ranking} DESC,id)")
+        conn.create_function("catalog_fold", 1, _fold, deterministic=True)
+        conn.execute("BEGIN IMMEDIATE")
+        enriched = "search_metadata" in _catalog_tables(conn)
+        source = _source(enriched)
+        affine_counts = _affine_counts(conn)
+        conn.execute("CREATE TABLE IF NOT EXISTS search_profiles (id TEXT PRIMARY KEY, discovery REAL, notability REAL, balanced REAL, evidence TEXT, version TEXT)")
+        conn.execute("DELETE FROM search_profiles")
+        count = 0
+        batch = []
+        for row in conn.execute(f"SELECT {SELECT} FROM {source} ORDER BY s.id"):
+            scores = _score(_record(row), affine_counts)
+            batch.append((row["id"], *(scores[key] for key in RANKINGS), json.dumps(scores["evidence"], separators=(",", ":")), SCORING_VERSION))
+            count += 1
+            if len(batch) == 1000:
+                conn.executemany("INSERT INTO search_profiles VALUES (?,?,?,?,?,?)", batch)
+                batch.clear()
+        conn.executemany("INSERT INTO search_profiles VALUES (?,?,?,?,?,?)", batch)
+        for ranking in RANKINGS:
+            conn.execute(f"CREATE INDEX IF NOT EXISTS search_rank_{ranking} ON search_profiles({ranking} DESC,id)")
+        fts = _build_text_index(conn, source)
+        conn.execute("CREATE TABLE IF NOT EXISTS search_catalog_state (scoring_version TEXT, text_version INTEGER)")
+        conn.execute("DELETE FROM search_catalog_state")
+        conn.execute("INSERT INTO search_catalog_state VALUES (?,?)", (SCORING_VERSION, _TEXT_INDEX_VERSION if fts else None))
+        for table, prefix in (("sequences", "search_profiles"), ("search_metadata", "search_metadata")):
+            if table == "search_metadata" and not enriched:
+                continue
             for action in ("INSERT", "UPDATE", "DELETE"):
-                conn.execute(f"DROP TRIGGER IF EXISTS search_profiles_{action.lower()}")
-                # Affine-relative counts depend on other catalog entries too.
-                conn.execute(f"CREATE TRIGGER search_profiles_{action.lower()} AFTER {action} ON sequences BEGIN DELETE FROM search_profiles; END")
-            if enriched:
-                for action in ("INSERT", "UPDATE", "DELETE"):
-                    # Changing an inbound edge can affect another entry's score.
-                    conn.execute(f"CREATE TRIGGER IF NOT EXISTS search_metadata_{action.lower()} AFTER {action} ON search_metadata BEGIN DELETE FROM search_profiles; END")
+                trigger = f"{prefix}_{action.lower()}"
+                conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+                # A single change can affect other entries through affine
+                # crowding and inbound links; invalidate the complete snapshot.
+                conn.execute(f"CREATE TRIGGER {trigger} AFTER {action} ON {table} BEGIN DELETE FROM search_catalog_state; END")
     return {"profiles": count, "enriched_metadata": enriched, "scoring_version": SCORING_VERSION}
+
+
+def _index_state(conn: sqlite3.Connection, tables: set[str]) -> tuple[bool, bool]:
+    if "search_catalog_state" in tables:
+        state = conn.execute("SELECT scoring_version,text_version FROM search_catalog_state").fetchone()
+        if state is None:
+            return False, False
+        return ("search_profiles" in tables and state[0] == SCORING_VERSION,
+                "search_text" in tables and state[1] == _TEXT_INDEX_VERSION)
+    if "search_profiles" in tables:
+        # Legacy builders wrote all profiles in one transaction; mutations
+        # removed all of them. A single row is enough to distinguish snapshots.
+        row = conn.execute("SELECT version FROM search_profiles LIMIT 1").fetchone()
+        return row is not None and row[0] == SCORING_VERSION, False
+    return False, False
+
+def _catalog_query(conn: sqlite3.Connection, query: str) -> tuple[str, str, list, bool, bool]:
+    tables = _catalog_tables(conn)
+    enriched = "search_metadata" in tables
+    indexed, fts = _index_state(conn, tables)
+    prefix5 = any(row[1] == "prefix5" for row in conn.execute("PRAGMA table_info(sequences)"))
+    where, params = _where(query, fts=fts, prefix5=prefix5)
+    return _source(enriched), where, params, enriched, indexed
+
 
 
 def search_catalog(query: str, *, db_path: str | Path | None = None, rank: str = "balanced", limit: int = 20, offset: int = 0) -> dict:
@@ -185,29 +316,32 @@ def search_catalog(query: str, *, db_path: str | Path | None = None, rank: str =
     if db_path is None:
         from .config import load_config
         db_path = load_config()["paths"]["db"]
-    where, params = _where(query)
     with closing(_connect(Path(db_path))) as conn:
         conn.execute("BEGIN")
-        source, enriched = _source(conn)
-        total = conn.execute(f"SELECT count(*) FROM {source} WHERE {where}", params).fetchone()[0]
-        indexed = conn.execute("SELECT 1 FROM sqlite_master WHERE name='search_profiles' AND type='table'").fetchone() is not None
+        source, where, params, enriched, indexed = _catalog_query(conn, query)
         if indexed:
-            valid = conn.execute(f"SELECT count(*) FROM {source} JOIN search_profiles p ON p.id=s.id WHERE ({where}) AND p.version=?", [*params, SCORING_VERSION]).fetchone()[0]
-            indexed = valid == total
-        if indexed:
-            rows = conn.execute(f"SELECT {SELECT},p.discovery,p.notability,p.balanced,p.evidence FROM {source} JOIN search_profiles p ON p.id=s.id WHERE {where} ORDER BY p.{rank} DESC,s.id LIMIT ? OFFSET ?", [*params, limit, offset])
+            count_sql = "SELECT count(*) FROM sequences" if where == "1" else f"SELECT count(*) FROM {source} WHERE {where}"
+            total = conn.execute(count_sql, params).fetchone()[0]
+            rows = conn.execute(f"SELECT {SELECT},p.discovery,p.notability,p.balanced,p.evidence FROM {source} JOIN search_profiles p ON p.id=s.id WHERE {where} ORDER BY p.{rank} DESC,p.id LIMIT ? OFFSET ?", [*params, limit, offset])
             selected = []
             for row in rows:
                 record = _record(row)
                 record["evidence"] = json.loads(record["evidence"])
                 selected.append(record)
         else:
-            affine_counts = _affine_counts(conn) if total else Counter()
+            affine_counts = None
+            total = 0
+
             def scored():
+                nonlocal total, affine_counts
                 for row in conn.execute(f"SELECT {SELECT} FROM {source} WHERE {where}", params):
+                    total += 1
                     record = _record(row)
+                    if affine_counts is None and _affine_key(record["terms"]) is not None:
+                        affine_counts = _affine_counts(conn)
                     record.update(_score(record, affine_counts))
                     yield record
+
             selected = heapq.nsmallest(offset + limit, scored(), key=lambda r: (-r[rank], r["id"]))[offset:]
     results = []
     for position, record in enumerate(selected, offset + 1):

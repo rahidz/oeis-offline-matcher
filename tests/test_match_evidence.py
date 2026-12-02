@@ -4,7 +4,8 @@ from pathlib import Path
 
 from oeis_matcher.build_index import build_index
 from oeis_matcher.candidates import get_candidate_bucket
-from oeis_matcher.cli import _combo_from_checkpoint, _combo_to_checkpoint, main
+from oeis_matcher.cli import _combo_from_checkpoint, main
+from oeis_matcher.serialization import combination_to_dict
 from oeis_matcher.combination_search import search_three_sequence_combinations
 from oeis_matcher.evidence import exact_evidence
 from oeis_matcher.explanation_ranking import rerank_explanations
@@ -74,7 +75,7 @@ def test_lan13_short_triple_reports_exact_agreement_only_where_checked():
     result = search_three_sequence_combinations(SequenceQuery(LAN13), candidates, coeffs=(-1, 1))
     match = next(match for match in result if match.ids == ("A000012", "A001477", "A070300"))
     assert match.evidence == exact_evidence(24, 7)
-    assert _combo_from_checkpoint(_combo_to_checkpoint(match)).evidence == match.evidence
+    assert _combo_from_checkpoint(combination_to_dict(match)).evidence == match.evidence
 
 
 def test_direct_wildcards_and_nontrivial_transform_use_distinct_comparison_spaces(tmp_path):

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from oeis_matcher.build_index import build_index
-from oeis_matcher.cli import _combo_to_checkpoint, _combos_from_checkpoint, _matches_from_checkpoint, _matches_to_checkpoint
+from oeis_matcher.cli import _combos_from_checkpoint, _matches_from_checkpoint, _matches_to_checkpoint
 from oeis_matcher.combination_search import (
     search_convolution_two_sequence_combinations,
     search_pointwise_two_sequence_combinations,
@@ -17,6 +17,7 @@ from oeis_matcher.combination_search import (
 )
 from oeis_matcher.query import parse_query
 from oeis_matcher.search_cursor import SearchCursor
+from oeis_matcher.serialization import combination_to_dict
 from oeis_matcher.storage import iter_sequences
 from oeis_matcher.transform_search import search_transform_matches
 from oeis_matcher.transforms import make_scale, make_shift
@@ -59,13 +60,13 @@ def test_sliced_combination_scan_matches_one_run(db, search, terms, params):
             query, source, limit=50, cursor=cursor, time_fn=lambda: next(ticks) / 1_000,
             max_time_s=slice_s, on_match=resumed_events.append, **params,
         )
-        if not cursor.paused:
+        if not cursor.paused or cursor.check_limited:
             break
         pauses += 1
         payload = cursor.snapshot()
         assert payload["position"] > row.get("position", [])
         assert payload["checks"] >= row.get("checks", 0)
-        payload["matches"] = [_combo_to_checkpoint(m) for m in payload["matches"]]
+        payload["matches"] = [combination_to_dict(m) for m in payload["matches"]]
         row = json.loads(json.dumps(payload))
         row["matches"] = _combos_from_checkpoint(row["matches"])
     else:
@@ -150,11 +151,17 @@ def test_max_reserves_expanded_pair_time_despite_regular_hit(tmp_path, monkeypat
 
 def test_similarity_resume_keeps_top_k_and_a_cumulative_candidate_limit(db):
     from oeis_matcher.ranking import rank_candidates_for_query
+    from oeis_matcher.models import SequenceRecord
+    from oeis_matcher.storage import write_records
 
     query = parse_query("2,4,6,9,14,18")
+    record = SequenceRecord("A000001", query.terms, len(query.terms), "Example", ["nonn"],
+                            (1, 2), "Example formula", True)
+    write_records([record], db)
     options = dict(top_k=3, candidate_limit=6)
     expected = rank_candidates_for_query(query, db, **options)
     assert len(expected) == 3
+    assert expected[0].record == record
     row = {}
     for _ in range(6):
         clock = count()
@@ -171,7 +178,16 @@ def test_similarity_resume_keeps_top_k_and_a_cumulative_candidate_limit(db):
     else:
         pytest.fail("similarity cursor failed to advance")
     assert row["checks"] == 4
-    assert [c.to_dict() for c in result] == [c.to_dict() for c in expected]
+    assert result == expected
+
+
+def test_cursor_saves_at_intervals_of_injected_clock():
+    saved = []
+    cursor = SearchCursor(save=saved.append)
+    clock = iter([1000, 1001.99, 1002, 1002, 1003.99, 1004, 1004])
+    for position in range(5):
+        assert not cursor.step((position,), deadline=None, time_fn=lambda: next(clock), checks=position)
+    assert [(row["position"], row["checks"]) for row in saved] == [([2], 2), ([4], 4)]
 
 
 def test_analysis_refinement_shares_transform_time_cap_and_streams_hits(db):
@@ -225,3 +241,49 @@ def test_analysis_remembers_expired_search_budget_during_finalization(db, monkey
     assert elapsed == 1.9
     assert result.diagnostics["time_budget_exhausted"]
     assert result.diagnostics["stop_reason"] == "time_limit"
+
+
+@pytest.mark.parametrize(("search", "terms", "params"), [
+    (search_two_sequence_combinations, "2,4,6,9,14,18", {"coeffs": (-1, 1, 2), "max_shift": 1}),
+    (search_two_sequence_combinations, "0,1,3,6,10,15", {"use_rational": True, "max_shift": 1}),
+    (search_three_sequence_combinations, "3,6,9,13,19,24", {"coeffs": (1, 2), "max_shift": 1}),
+    (search_pointwise_two_sequence_combinations, "2,6,15,28,55,78", {"max_shift": 1}),
+    (search_convolution_two_sequence_combinations, "2,7,17,34,62,103", {}),
+])
+def test_check_limited_combinations_resume_at_next_trial(db, search, terms, params):
+    query = parse_query(terms)
+    records = list(iter_sequences(db))
+    options = dict(limit=50, **params)
+    expected_events = []
+    expected = search(query, records, on_match=expected_events.append, **options)
+    assert expected
+
+    cursor = SearchCursor()
+    events = []
+    for cap in (1, 3, 9, 24, 100_000):
+        actual = search(query, records, max_checks=cap, cursor=cursor, on_match=events.append, **options)
+        if cap < 24:
+            assert cursor.paused and cursor.check_limited and cursor.checks == cap
+        cursor = SearchCursor(cursor.snapshot())
+    assert actual == expected
+    assert events == expected_events
+
+
+@pytest.mark.parametrize("search", [
+    search_two_sequence_combinations_expanded,
+    search_three_sequence_combinations_expanded,
+    search_pointwise_two_sequence_combinations_expanded,
+])
+def test_zero_slice_keeps_resumed_combination_matches(db, search):
+    terms = {
+        search_two_sequence_combinations_expanded: "2,4,6,9,14,18",
+        search_three_sequence_combinations_expanded: "3,6,9,13,19,24",
+        search_pointwise_two_sequence_combinations_expanded: "2,6,15,28,55,78",
+    }
+    query = parse_query(terms[search])
+    matches = search(query, db)
+    assert matches
+    cursor = SearchCursor({"matches": matches, "position": [2, 3]})
+    result = search(query, db, cursor=cursor, max_time_s=0)
+    assert result == matches
+    assert cursor.paused and cursor.position == (2, 3)

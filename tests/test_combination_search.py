@@ -808,3 +808,111 @@ def test_three_sequence_self_reference_enabled(tmp_path: Path):
         allow_self_reference=True,
     )
     assert any(m.ids == ("A780000", "A780000", "A780000") for m in on)
+
+
+def test_rational_pair_pivots_on_nonadjacent_rows_with_large_integers():
+    from fractions import Fraction
+    from oeis_matcher.models import SequenceRecord
+
+    huge = 10**500
+    records = [
+        SequenceRecord("A100000", [2 * huge, 0, 0, 2, 0], 5),
+        SequenceRecord("A200000", [0, 0, 6 * huge, 0, 6], 5),
+    ]
+    query = parse_query(f"{huge},0,{2 * huge},1,2")
+    hits = search_two_sequence_combinations(query, records, coeffs=(), use_rational=True)
+    assert [hit.coeffs for hit in hits] == [(Fraction(1, 2), Fraction(1, 3))]
+    assert hits[0].latex_expression.startswith("a_{n} = ")
+
+
+def test_rational_triple_pivots_on_nonadjacent_rows_with_large_integers():
+    from fractions import Fraction
+    from oeis_matcher.combination_search import search_three_sequence_combinations
+    from oeis_matcher.models import SequenceRecord
+
+    huge = 10**500
+    records = [
+        SequenceRecord("A100000", [2 * huge, 0, 0, 0, 0], 5),
+        SequenceRecord("A200000", [0, 0, 3 * huge, 0, 0], 5),
+        SequenceRecord("A300000", [0, 0, 0, 0, 4 * huge], 5),
+    ]
+    query = parse_query(f"{huge},0,{huge},0,{huge}")
+    hits = search_three_sequence_combinations(query, records, coeffs=(), use_rational=True)
+    assert [hit.coeffs for hit in hits] == [(Fraction(1, 2), Fraction(1, 3), Fraction(1, 4))]
+
+
+def test_rational_fit_rejects_huge_cancellation_exactly():
+    from oeis_matcher.models import SequenceRecord
+
+    huge = 10**500
+    records = [
+        SequenceRecord("A100000", [huge, 0, 3], 3),
+        SequenceRecord("A200000", [huge - 1, 4, 0], 3),
+    ]
+    assert not search_two_sequence_combinations(parse_query("1,-4,3"), records, use_rational=True)
+
+
+def test_convolution_does_not_treat_missing_terms_as_zero():
+    from oeis_matcher.models import SequenceRecord
+
+    query = parse_query("4,0,0")
+    short = SequenceRecord("A100000", [2], 1)
+    assert not search_convolution_two_sequence_combinations(query, [short])
+    full = SequenceRecord("A200000", [2, 0, 0], 3)
+    assert {m.operator for m in search_convolution_two_sequence_combinations(query, [full])} == {"cauchy", "dirichlet"}
+
+
+def test_pointwise_diversity_keeps_different_operators_on_the_same_components():
+    from dataclasses import replace
+    from oeis_matcher.combination_search import merge_combination_families
+    from oeis_matcher.models import SequenceRecord
+
+    pair = [
+        SequenceRecord("A100000", [1, 2, 3], 3),
+        SequenceRecord("A200000", [1, 1, 1], 3),
+    ]
+    hits = search_pointwise_two_sequence_combinations(parse_query("1,2,3"), pair)
+    valid = [m for m in hits if m.ids == ("A100000", "A200000")]
+    assert {m.operator for m in valid} == {"mul", "lcm"}
+    legacy = [replace(m, operator=None) for m in valid]
+    assert len(merge_combination_families({"pointwise": legacy})) == 2
+
+
+def test_linear_aliases_share_scaled_symbolic_keys():
+    from dataclasses import replace
+    from oeis_matcher.combination_search import merge_combination_families
+    from oeis_matcher.models import CombinationMatch
+
+    original = CombinationMatch(("A100000", "A200000"), (None, None), (1, -1), (0, 0), 5, 1.0, "a(n) = 1*A100000(n) + -1*A200000(n)")
+    scaled = replace(original, coeffs=(2, -2), expression="a(n) = 2*A100000(n) + -2*A200000(n)")
+    assert len(merge_combination_families({"linear_pair": [original, scaled], "linear2": [scaled]})) == 1
+
+
+def test_triple_fast_probe_reports_partial_evidence_without_preempting_shifted_matches():
+    from oeis_matcher.combination_search import search_three_sequence_combinations
+    from oeis_matcher.evidence import exact_evidence
+    from oeis_matcher.models import SequenceRecord
+
+    def rec(n, terms):
+        return SequenceRecord(f"A{n:06d}", terms, len(terms))
+
+    full = [
+        rec(4, [1, 0, 0, 0, 0, 0]),
+        rec(5, [0, 16, 24, 22, 14, 4]),
+        rec(6, [2, 2, 2, 2, 2, 2]),
+        rec(7, [999, 6, 5, 12, 1, 7, 0]),
+        rec(8, [1, 2, 3, 4, 5, 6]),
+        rec(9, [-1, 29, 37, 43, 20, 6]),
+    ]
+    short = [rec(i, r.terms[:-1]) for i, r in enumerate(full[:3], start=1)]
+    query = parse_query("6,36,52,48,32,12")
+    seen = []
+    hits = search_three_sequence_combinations(
+        query, short + full, coeffs=(1, 2), max_shift=1, limit=1, on_match=seen.append,
+    )
+    partial = next(m for m in seen if m.ids == ("A000001", "A000002", "A000003"))
+    assert partial.evidence == exact_evidence(6, 5)
+    assert len(partial.combined_terms) == 5
+    assert any(m.ids == ("A000004", "A000005", "A000006") and m.shifts == (0, 0, 0) for m in seen)
+    assert hits[0].ids == ("A000007", "A000008", "A000009")
+    assert hits[0].shifts == (1, 0, 0)

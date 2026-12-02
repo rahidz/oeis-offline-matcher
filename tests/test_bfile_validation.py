@@ -101,20 +101,30 @@ def test_bfile_lookup_rejects_conflicting_overlap_and_honors_deadline(tmp_path):
         stopped.origin("A700001", [21, 34, 55], 10)
 
 
+def test_bfile_origin_needs_a_matching_overlap_even_with_catalog_offset(tmp_path):
+    _bfile(tmp_path, "A700001", 3, [13, 21, 34])
+    bfiles = LocalBFiles(manifest_db=None, files_roots=(tmp_path,))
+    assert bfiles.read("A700001", start=0, count=6) is None  # Cache a wider interval.
+    assert bfiles.origin("A700001", [3, 5, 8], 0) is None
+    assert bfiles.origin("A700001", [3, 5, 8, 13], 0) == 0
+
+
 @pytest.mark.parametrize(
-    ("family", "expression", "query", "following"),
+    ("family", "expression", "operator", "query", "following"),
     [
-        ("pointwise", "a(n) = A700001(n)*A700002(n)", [10, 40, 90, 160], [250]),
-        ("convolution", "a(n) = (A700001 * A700002)_n", [10, 40, 100, 200], [350]),
-        ("modclass", "a(2n) = A700001(n); a(2n+1) = A700002(n)", [1, 10, 2, 20, 3, 30, 4, 40], [5, 50]),
+        ("pointwise", "a(n) = A700001(n)*A700002(n)", None, [10, 40, 90, 160], [250]),
+        ("pointwise", "display label", "gcd", [1, 2, 3, 4], [5]),
+        ("convolution", "display label", "cauchy", [10, 40, 100, 200], [350]),
+        ("convolution", "display label", "dirichlet", [10, 40, 60, 120], [100]),
+        ("modclass", "a(2n) = A700001(n); a(2n+1) = A700002(n)", None, [1, 10, 2, 20, 3, 30, 4, 40], [5, 50]),
     ],
 )
-def test_bfile_extensions_reproduce_original_operators(tmp_path, family, expression, query, following):
+def test_bfile_extensions_reproduce_original_operators(tmp_path, family, expression, operator, query, following):
     _bfile(tmp_path, "A700001", 1, [1, 2, 3, 4, 5])
     _bfile(tmp_path, "A700002", 100, [10, 20, 30, 40, 50])
     candidate = CombinationMatch(
         ("A700001", "A700002"), (None, None), (1, 1), (0, 0),
-        6 if family == "modclass" else 3, 3, expression,
+        6 if family == "modclass" else 3, 3, expression, operator=operator,
     )
     records = {
         "A700001": SequenceRecord("A700001", [1, 2, 3]),
@@ -124,3 +134,15 @@ def test_bfile_extensions_reproduce_original_operators(tmp_path, family, express
     row = validate_combination(bfiles, candidate, query, family=family, candidate_terms=records)
     assert row["matched_positions"] == len(query)
     assert row["next_terms"] == following
+
+
+def test_modclass_validation_does_not_wrap_negative_shift(tmp_path):
+    _bfile(tmp_path, "A700001", 0, [1, 2, 3, 4])
+    _bfile(tmp_path, "A700002", 0, [10, 20, 30, 40])
+    records = {
+        "A700001": SequenceRecord("A700001", [1, 2, 3]),
+        "A700002": SequenceRecord("A700002", [10, 20, 30]),
+    }
+    match = CombinationMatch(("A700001", "A700002"), (None, None), (1, 1), (-1, 0), 1, 1, "modclass")
+    files = LocalBFiles(manifest_db=None, files_roots=(tmp_path,))
+    assert validate_combination(files, match, [4, 10], family="modclass", candidate_terms=records) is None

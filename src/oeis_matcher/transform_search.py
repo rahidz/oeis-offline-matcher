@@ -10,6 +10,7 @@ from .evidence import evidence_score, exact_evidence
 from .matcher import DBExactMatcher, candidate_sequences, match_exact
 from .models import Match, SequenceQuery, SequenceRecord
 from .search_cursor import SearchCursor
+from .similarity import variance
 from .storage import invariant_stats
 from .transforms import (
     Transform,
@@ -21,22 +22,13 @@ from .transforms import (
     describe_chain,
 )
 
+_MOMENT_TRANSFORMS = {"hankel", "s_fraction", "j_fraction_alpha", "j_fraction_beta"}
+
 
 def _popularity_bonus(keywords: list[str] | None, weights: dict[str, float] | None) -> float:
     if not keywords or not weights:
         return 0.0
     return sum(weights.get(k, 0.0) for k in keywords)
-
-def _variance(values: list[int]) -> float | None:
-    if len(values) < 2:
-        return None
-    try:
-        m = sum(values) / len(values)
-        return sum((v - m) ** 2 for v in values) / len(values)
-    except OverflowError:
-        # Extremely large integers (e.g., from exp transforms). Skip variance-based heuristics.
-        return None
-
 
 def _is_simple_arith_prog(seq: list[int]) -> tuple[bool, int | None]:
     """
@@ -80,6 +72,10 @@ def _allows_low_diversity(chain: Sequence[Transform]) -> bool:
         if name.startswith("movsum("):
             return True
         if name == "gcd_norm":
+            return True
+        if name in _MOMENT_TRANSFORMS:
+            # Moment sequences with substantial growth can have constant
+            # determinants or continued-fraction coefficients.
             return True
         if name in {
             "inv_binomial",
@@ -165,7 +161,8 @@ def _render_symbolic_chain(chain: Sequence[Transform], *, latex: bool = False) -
             expr = (f"\\mathrm{{movsum}}({name[name.index('(')+1:-1]},{expr})") if latex else f"movsum({expr})"
         else:
             if latex:
-                expr = f"\\mathrm{{{name}}}({expr})"
+                label = name.replace("_", r"\_")
+                expr = f"\\mathrm{{{label}}}({expr})"
             else:
                 expr = f"{name}({expr})"
     return expr
@@ -252,26 +249,24 @@ def search_transform_matches(
             return False
         return True
 
-    def _single_steps():
-        for first, t1 in cursor.seek(transforms, (0,)):
-            yield (0, first), [t1]
-
-    def _longer_chains():
-        for depth_index, depth in cursor.seek(range(1, max_depth + 1)):
-            if depth == 1:
-                continue
-            if depth == 2:
-                for first, t1 in cursor.seek(transforms, (depth_index,)):
-                    for second, t2 in cursor.seek(transforms, (depth_index, first)):
-                        yield (depth_index, first, second), [t1, t2]
-            else:
-                for index, chain in cursor.seek(product(transforms, repeat=depth), (depth_index,)):
-                    yield (depth_index, index), list(chain)
-
-    def _chains():
-        if max_depth >= 1 and cursor.resume[:1] in ((), (0,)):
-            yield from _single_steps()
-        yield from _longer_chains()
+    def _chains(near: bool):
+        resume_level = cursor.resume[0] if cursor.resume else 0
+        # Try every transform against the inexpensive near-start indexes before
+        # scanning a catalog-wide candidate set for any one transform.
+        for base in (0, max_depth) if near else (0,):
+            for depth in range(max(1, resume_level - base + 1), max_depth + 1):
+                level = base + depth - 1
+                indexed_only = near and base == 0
+                if depth == 1:
+                    for first, t1 in cursor.seek(transforms, (level,)):
+                        yield (level, first), [t1], indexed_only
+                elif depth == 2:
+                    for first, t1 in cursor.seek(transforms, (level,)):
+                        for second, t2 in cursor.seek(transforms, (level, first)):
+                            yield (level, first, second), [t1, t2], indexed_only
+                else:
+                    for index, chain in cursor.seek(product(transforms, repeat=depth), (level,)):
+                        yield (level, index), list(chain), indexed_only
 
     if snippet_len is None:
         snippet_len = len(query.terms) if query.terms else None
@@ -283,7 +278,7 @@ def search_transform_matches(
     seen = cursor.seen
     q_terms_no_none = [v for v in query.terms if v is not None]
     q_distinct = len(set(q_terms_no_none))
-    q_var = _variance(q_terms_no_none) if q_terms_no_none else None
+    q_var = variance(q_terms_no_none)
     all_same_query = len(set(query.terms)) == 1 if query.terms else False
     q_len = len(q_terms_no_none)
     q_nonzero = sum(1 for v in q_terms_no_none if v != 0)
@@ -297,16 +292,9 @@ def search_transform_matches(
     deadline = None if max_time_s is None else t_start + max(0.0, float(max_time_s))
     inv_stats = invariant_stats(Path(db_path))
 
-    # For prefix-only transform searches (most common), reuse a single DB connection
-    # for exact matching so we avoid reconnecting and parsing candidate sequences
-    # for every transform chain.
-    db_conn = None
-    db_matcher: DBExactMatcher | None = None
-    if not query.allow_subsequence:
-        import sqlite3
+    import sqlite3
 
-        db_conn = sqlite3.connect(str(Path(db_path)))
-        db_matcher = DBExactMatcher(db_conn)
+    db_conn = sqlite3.connect(str(Path(db_path)))
 
     level1 = {}
     initial_terms = list(query.terms)
@@ -320,12 +308,17 @@ def search_transform_matches(
         return _trim_transform_results(list(best_by_key.values()), limit)
 
 
-    factorization_stop = None if deadline is None else lambda: time_fn() >= deadline
+    factorization_stop = lambda: deadline is not None and time_fn() >= deadline
     try:
-        for position, chain in _chains():
+        db_matcher = DBExactMatcher(db_conn)
+        near = query.allow_subsequence and db_matcher.has_shifted_prefixes
+        for position, chain, indexed_only in _chains(near):
             if cursor.step(position, deadline, time_fn):
                 return finish()
             if any(not _allow_pair(t1, t2) for t1, t2 in zip(chain, chain[1:])):
+                continue
+            comp = _chain_complexity(chain)
+            if max_complexity is not None and comp > max_complexity:
                 continue
             token = _factorization_stop.set(factorization_stop)
             try:
@@ -350,7 +343,7 @@ def search_transform_matches(
             chain_has_rle = any(t.name == "rle_len" for t in chain)
 
             t_distinct = len(set(transformed_terms)) if transformed_terms else 0
-            t_var = _variance(transformed_terms)
+            t_var = variance(transformed_terms)
             t_is_arith, t_arith_step = _is_simple_arith_prog(transformed_terms) if transformed_terms else (False, None)
             rarity = _invariant_rarity_bonus(transformed_terms, inv_stats)
             chain_has_cumprod = any(t.name == "cumprod" for t in chain)
@@ -391,7 +384,7 @@ def search_transform_matches(
                     # those through while still dropping constants from arbitrary
                     # noisy chains.
                     allows_constants = any(
-                        t.name.startswith("diff") or t.name in {"partial_sum", "ratio_int"}
+                        t.name.startswith("diff") or t.name in {"partial_sum", "ratio_int"} or t.name in _MOMENT_TRANSFORMS
                         for t in chain
                     )
                     if not (allow_low_diversity and allows_constants):
@@ -415,7 +408,7 @@ def search_transform_matches(
                     if t_is_arith and abs(t_arith_step or 0) == 1 and transformed_terms[0] == 1:
                         continue
 
-            key_terms = ("terms", tuple(transformed_terms))
+            key_terms = ("near_terms" if indexed_only else "terms", tuple(transformed_terms))
             if key_terms in seen:
                 continue
             seen.add(key_terms)
@@ -439,13 +432,14 @@ def search_transform_matches(
                 allow_subsequence=query.allow_subsequence,
             )
 
-            if db_matcher is not None:
+            if indexed_only or not query.allow_subsequence:
                 matches = db_matcher.match(
                     t_query,
                     limit=match_limit,
                     snippet_len=snippet_len,
                     deadline_s=deadline,
                     time_fn=time_fn,
+                    indexed_only=indexed_only,
                 )
             else:
                 seq_iter = _sequence_iter_for_terms(
@@ -477,9 +471,6 @@ def search_transform_matches(
                 if key in seen:
                     continue
                 seen.add(key)
-                comp = _chain_complexity(chain)
-                if max_complexity is not None and comp > max_complexity:
-                    continue
                 pop_bonus = _popularity_bonus(m.keywords, popularity_weights) if popularity_weights else 0.0
                 score = _score_match(
                     m,
@@ -556,8 +547,7 @@ def search_transform_matches(
 
         return finish()
     finally:
-        if db_conn is not None:
-            db_conn.close()
+        db_conn.close()
 
 
 def _sorted_transform_results(results: List[Match]) -> List[Match]:
@@ -719,13 +709,6 @@ def _score_match(
     if rarity_bonus > 0:
         score *= 1.0 + 0.03 * min(rarity_bonus, 6.0)
 
-    # Offset alignment bonus (prefix matches aligning to sequence offset start)
-    if m.match_type == "prefix" and m.seq_offset and m.seq_offset[0] is not None:
-        if m.offset == m.seq_offset[0]:
-            score *= 1.05
-        elif m.offset > m.seq_offset[0]:
-            score *= 0.97
-
     # Formula presence: tiny bonus
     if m.has_formula:
         score *= 1.02
@@ -734,94 +717,7 @@ def _score_match(
 
 
 def _chain_complexity(chain: Sequence[Transform]) -> float:
-    weight = 0.0
-    for t in chain:
-        name = t.name
-        if name.startswith("scale("):
-            weight += 0.6
-        elif name.startswith("affine("):
-            weight += 1.0
-        elif name.startswith("shift("):
-            weight += 0.4
-        elif name == "diff":
-            weight += 1.2
-        elif name.startswith("diff^"):
-            weight += 1.6
-        elif name == "partial_sum":
-            weight += 1.1
-        elif name == "alt_sign":
-            weight += 0.5
-        elif name == "cumprod":
-            weight += 1.8
-        elif name.startswith("decimate"):
-            weight += 1.5
-        elif name == "gcd_norm":
-            weight += 0.3
-        elif name == "abs":
-            weight += 0.2
-        elif name == "popcount":
-            weight += 1.2
-        elif name.startswith("digitsum"):
-            weight += 1.0
-        elif name.startswith("mod("):
-            weight += 0.9
-        elif name == "xor_index":
-            weight += 1.3
-        elif name == "reverse":
-            weight += 0.5
-        elif name in ("even_terms", "odd_terms"):
-            weight += 0.8
-        elif name.startswith("movsum("):
-            weight += 1.0
-        elif name == "binomial":
-            weight += 1.6
-        elif name == "inv_binomial":
-            weight += 1.7
-        elif name == "euler":
-            weight += 1.7
-        elif name == "euler_ogf":
-            weight += 2.2
-        elif name == "inv_euler_ogf":
-            weight += 2.4
-        elif name == "stirling1":
-            weight += 1.9
-        elif name == "stirling2":
-            weight += 1.9
-        elif name == "inv_stirling1":
-            weight += 2.0
-        elif name == "inv_stirling2":
-            weight += 2.0
-        elif name == "ogf_inv":
-            weight += 2.5
-        elif name == "series_reversion":
-            weight += 2.7
-        elif name == "rle_len":
-            weight += 1.9
-        elif name == "mobius":
-            weight += 1.7
-        elif name in ("omega", "bigomega", "tau", "sigma", "phi", "v2", "lpf", "gpf", "rad", "liouville"):
-            weight += 1.3
-        elif name == "squarefree":
-            weight += 1.1
-        elif name.startswith("vp("):
-            weight += 1.3
-        elif name == "ratio_int":
-            weight += 1.2
-        elif name in ("index_square", "prime_index", "index_pow2", "index_factorial", "index_triangular", "index_fibonacci"):
-            weight += 1.1
-        elif name.startswith("index_powk("):
-            weight += 1.2
-        elif name.startswith("concat("):
-            weight += 1.4
-        elif name.startswith("log"):
-            weight += 1.5
-        elif name.startswith("exp"):
-            weight += 1.8
-        elif name == "rle_dec":
-            weight += 1.9
-        else:
-            weight += 1.0
-    return weight
+    return sum(t.complexity for t in chain)
 
 
 def _sign_pattern(values: list[int]) -> str:

@@ -4,6 +4,8 @@ import errno
 import json
 import math
 import os
+import re
+import secrets
 import signal
 import socket
 import sqlite3
@@ -13,39 +15,136 @@ import threading
 import uuid
 import webbrowser
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from .config import load_config
 from .freshness import build_status_report
 from .investigations import InvestigationStore
 
-COMMANDS = {
-    "build-index", "sync", "status", "bfetch", "bindex", "bsearch",
-    "optimize-db", "match", "tsearch", "combo", "analyze", "selfcheck", "search",
-    "affine", "affine-index", "bwindow", "opportunities",
+# Only the workbench's own controls may reach argparse. Paths and network
+# sources come from trusted CLI defaults/configuration, not HTTP requests.
+# Each entry lists switches, then flags with values.
+JOB_OPTIONS = {
+    "search": ("", "rank limit offset"),
+    "analyze": (
+        """subsequence show-formula timings no-subsequence-fallback bfile-windows
+        combo-rational triple-rational combo-expanded combo-discovery rerank resume""",
+        """time-cap limit tlimit similar show-terms exclude-ids prediction-horizon index-origin
+        term-costs max-term-cost max-depth scale-values beta-values shift-values decimate
+        extra-transforms transform-min-score transform-max-complexity combos triples combo-candidates
+        combo-coeffs combo-max-shift combo-component-transforms pointwise-ops pointwise-limit
+        convolution-ops convolution-limit modclass combo-candidate-max-time combo-expanded-max-time
+        combo-expanded-anchors combo-discovery-limit checkpoint rerank-limit rerank-quotas""",
+    ),
+    "match": (
+        "subsequence show-formula no-subsequence-fallback",
+        "time-cap limit min-match-length show-terms similar min-corr max-mse variance-band growth-band exclude-ids",
+    ),
+    "affine": ("", "limit exclude-ids"),
+    "tsearch": (
+        "subsequence show-formula allow-constant-transforms no-diff no-partial-sum no-abs no-gcd-norm",
+        """time-cap limit max-depth scale-values beta-values shift-values decimate extra-transforms
+        transform-min-score transform-max-complexity max-time variance-band growth-band exclude-ids show-terms""",
+    ),
+    "combo": (
+        "rational expanded expanded-pointwise combo-unfiltered wide-prefilter triple-rational discovery timings",
+        """time-cap limit coeffs max-shift max-shift-back candidates candidate-max-time max-checks min-score
+        max-complexity component-transforms include-ids exclude-ids expanded-max-time expanded-anchors
+        triples triple-candidates triple-max-checks pointwise-ops convolution-ops modclass modclass-moduli
+        discovery-limit discovery-max-time discovery-tools show-terms""",
+    ),
+    "opportunities": ("", "kind limit scan-limit before"),
+    "status": ("refresh-if-stale no-refresh-if-stale", "max-age-days"),
+    "sync": ("force clone-oeisdata", ""),
+    "build-index": ("", "max-terms"),
+    "optimize-db": ("analyze add-prefix-shifts", "max-prefix-shift"),
+    "affine-index": ("", ""),
+    "bsearch": ("refresh-cache", "limit max-time threads"),
+    "bwindow": ("", "limit max-time threads"),
+    "bfetch": ("force", ""),
+    "bindex": ("rebuild", ""),
+    "selfcheck": (
+        "no-regressions fail-fast pairs-only triples-only",
+        """random-trials pointwise-trials convolution-trials seed qlen min-length pair-max-time
+        pointwise-max-time convolution-max-time scan-stride""",
+    ),
 }
+COMMANDS = set(JOB_OPTIONS)
 JSON_COMMANDS = COMMANDS - {"build-index", "sync"}
+PROFILE_COMMANDS = {"analyze", "match", "tsearch", "combo"}
+POSITIONAL_COMMANDS = PROFILE_COMMANDS | {"search", "affine", "opportunities", "bsearch", "bwindow", "bfetch"}
 ASSETS = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"), "/app.js": ("app.js", "text/javascript")}
 LOOPBACKS = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY = 64 * 1024
 MAX_OUTPUT = 4 * 1024 * 1024
+SOCKET_TIMEOUT = 10
 ANALYZE_STOP_GRACE = 5
+SERVER_VERSION = "oeis-ui/2"
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _hostname(value: str) -> str | None:
-    try:
-        return urlsplit(f"//{value}").hostname
-    except ValueError:
-        return None
+def _job_args(command: str, args: list[str], checkpoint_root: Path) -> list[str]:
+    if command not in COMMANDS:
+        raise ValueError(f"unsupported command: {command}")
+    if not isinstance(args, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in args):
+        raise ValueError("args must be an array of strings")
+    raw_switches, raw_values = JOB_OPTIONS[command]
+    switches = set(raw_switches.split())
+    values = set(raw_values.split())
+    if command in PROFILE_COMMANDS:
+        switches.update(("fast", "deep", "max"))
+        values.add("preset")
+    if command in JSON_COMMANDS:
+        switches.add("json")
+
+    options, positionals = [], []
+    seen_separator = False
+    remaining = iter(args)
+    for arg in remaining:
+        if seen_separator:
+            positionals.append(arg)
+        elif arg == "--":
+            seen_separator = True
+        elif arg.startswith("--"):
+            name, equals, value = arg[2:].partition("=")
+            if name in switches and not equals:
+                options.append(arg)
+            elif name in values:
+                if not equals:
+                    value = next(remaining, None)
+                if not value or (not equals and value.startswith("--")):
+                    raise ValueError(f"--{name} requires a value")
+                if name == "checkpoint":
+                    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:\.json)?", value):
+                        raise ValueError("checkpoint must be a name, not a file path")
+                    filename = value if value.endswith(".json") else f"{value}.json"
+                    path = checkpoint_root / filename
+                    if (checkpoint_root.is_symlink() or path.is_symlink()
+                            or path.with_suffix(".json.tmp").is_symlink()):
+                        raise ValueError("checkpoint must not use a symbolic link")
+                    value = str(path)
+                options.append(f"--{name}={value}")
+            else:
+                raise ValueError(f"--{name} is not an option for this workbench command")
+        else:
+            positionals.append(arg)
+    if command in POSITIONAL_COMMANDS:
+        if len(positionals) > 1 or (not positionals and command != "opportunities"):
+            raise ValueError(f"{command} requires one query argument")
+    elif positionals:
+        raise ValueError(f"{command} takes no query argument")
+    if "--resume" in options and not any(option.startswith("--checkpoint=") for option in options):
+        raise ValueError("choose a checkpoint name before resuming")
+    if command in JSON_COMMANDS and "--json" not in options:
+        options.append("--json")
+    return options + (["--", *positionals] if positionals else [])
 
 
 def _json_safe(value):
@@ -66,6 +165,7 @@ class JobManager:
     def __init__(self, max_history: int = 12, *, investigations_path: Path = Path("data/investigations.sqlite3")):
         self.max_history = max_history
         self.investigations = InvestigationStore(investigations_path)
+        self.checkpoint_root = investigations_path.parent / "web-checkpoints"
         self.jobs: OrderedDict[str, dict] = OrderedDict()
         self.active_id: str | None = None
         self.workers: dict[str, threading.Thread] = {}
@@ -73,7 +173,7 @@ class JobManager:
         self.lock = threading.Lock()
 
     def _snapshot(self, job: dict) -> dict:
-        return {key: value for key, value in job.items() if key != "process"}
+        return {key: value for key, value in job.items() if key not in {"process", "finalizing"}}
 
     def _summary(self, job: dict) -> dict:
         return {
@@ -93,18 +193,11 @@ class JobManager:
         self, command: str, args: list[str], *,
         investigation_id: str | None = None, parent_run_id: str | None = None,
     ) -> dict:
-        if command not in COMMANDS:
-            raise ValueError(f"unsupported command: {command}")
-        if not isinstance(args, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in args):
-            raise ValueError("args must be an array of strings")
+        effective_args = _job_args(command, args, self.checkpoint_root)
         if investigation_id is not None or parent_run_id is not None:
             if command != "analyze" or not isinstance(investigation_id, str) or not isinstance(parent_run_id, str):
                 raise ValueError("an investigation analysis requires an investigation and a parent run")
             self.investigations.get_run(investigation_id, parent_run_id)
-        effective_args = list(args)
-        if command in JSON_COMMANDS and "--json" not in effective_args:
-            separator = effective_args.index("--") if "--" in effective_args else len(effective_args)
-            effective_args.insert(separator, "--json")
         with self.lock:
             if self.closing:
                 raise RuntimeError("server is shutting down")
@@ -138,83 +231,86 @@ class JobManager:
             worker.start()
         return self.get(job_id)
 
-    def _complete(self, job: dict, **changes) -> None:
-        job.update(changes)
-        if job.get("investigation_id"):
+    def _complete(self, job: dict, *, status: str, **changes) -> None:
+        changes.update(status=status, finished_at=_now(), process=None)
+        with self.lock:
+            job["finalizing"] = True
+            snapshot = self._snapshot(job | changes) if job.get("investigation_id") else None
+        if snapshot is not None:
             try:
-                self.investigations.append_run(job["investigation_id"], self._snapshot(job))
+                self.investigations.append_run(snapshot["investigation_id"], snapshot)
             except (OSError, sqlite3.Error) as exc:
-                job["investigation_save_error"] = str(exc)
+                changes["investigation_save_error"] = str(exc)
+        with self.lock:
+            job.update(changes)
+            if self.active_id == job["id"]:
+                self.active_id = None
+            self.workers.pop(job["id"], None)
+            self._prune()
 
     def _run(self, job_id: str) -> None:
         with self.lock:
             job = self.jobs[job_id]
             argv = [sys.executable, "-m", "oeis_matcher.cli", job["command"], *job["effective_args"]]
             job["started_at"] = _now()
+            stopping = job["cancel_requested"] or self.closing
         try:
-            with self.lock:
-                if job["cancel_requested"] or self.closing:
-                    self._complete(job, status="cancelled", finished_at=_now(), returncode=-signal.SIGTERM)
-                    return
+            if stopping:
+                self._complete(job, status="cancelled", returncode=-signal.SIGTERM)
+                return
             process = subprocess.Popen(
                 argv,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 start_new_session=os.name != "nt",
+                env={**os.environ, "OEIS_WEB_PROGRESS": "1"} if job["command"] == "analyze" else None,
             )
             stdout, stderr, truncated = self._capture(job, process)
             returncode = process.returncode
             try:
                 output = json.loads(stdout) if stdout.strip() else None
                 output_type = "json" if stdout.strip() else None
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 output, output_type = stdout, "text"
             diagnostics = output.get("diagnostics") if isinstance(output, dict) else None
             reason = diagnostics.get("stop_reason") if isinstance(diagnostics, dict) else None
-            with self.lock:
-                cancelled = reason == "cancelled" or (job["cancel_requested"] and reason != "time_limit")
-                self._complete(
-                    job,
-                    status="cancelled" if cancelled else ("completed" if returncode == 0 else "failed"),
-                    finished_at=job["finished_at"] or _now(),
-                    returncode=returncode,
-                    output=output,
-                    output_type=output_type,
-                    stderr=stderr,
-                    output_truncated=truncated,
-                    process=None,
-                )
-        except Exception as exc:
-            with self.lock:
-                self._complete(job, status="cancelled" if job["cancel_requested"] else "failed", finished_at=_now(), stderr=str(exc), process=None)
-        finally:
-            with self.lock:
-                if self.active_id == job_id:
-                    self.active_id = None
-                self.workers.pop(job_id, None)
-                self._prune()
+            # A stop request is not proof that the child actually stopped.
+            # In particular Analyze may publish a complete report as it exits.
+            interrupted = returncode < 0 or (os.name == "nt" and returncode != 0)
+            # Analyze exits 130 on cancellation even if its report is too
+            # large to retain and the JSON stop reason is unavailable.
+            cancelled = reason == "cancelled" or (job["command"] == "analyze" and returncode == 130) or (
+                job["cancel_requested"] and reason != "time_limit" and interrupted
+            )
+            self._complete(
+                job, status="cancelled" if cancelled else ("completed" if returncode == 0 else "failed"),
+                returncode=returncode, output=output, output_type=output_type,
+                stderr=stderr, output_truncated=truncated,
+            )
+        except Exception as exc:  # noqa: BLE001 - always settle the job on a worker failure
+            self._complete(job, status="cancelled" if job["cancel_requested"] else "failed", stderr=str(exc))
 
     def _capture(self, job: dict, process: subprocess.Popen) -> tuple[str, str, bool]:
-        captured: dict[str, str] = {}
-        truncated = [False]
+        captured: dict[str, bytearray] = {}
+        truncated = set()
         analyze = job["command"] == "analyze"
 
         def read(name: str, stream) -> None:
-            if analyze and name == "stdout":
-                captured[name] = stream.read()
-                return
-            parts, remaining = [], MAX_OUTPUT
-            while chunk := stream.read(64 * 1024):
-                kept = min(len(chunk), remaining)
-                if kept:
-                    parts.append(chunk[:kept])
-                    remaining -= kept
-                if kept < len(chunk):
-                    truncated[0] = True
-            captured[name] = "".join(parts)
+            progress = analyze and name == "stderr"
+            buffer = captured[name] = bytearray()
+            read_chunk = stream.readline if progress else stream.read
+            with stream:
+                at_line_start = True
+                while chunk := read_chunk(64 * 1024):
+                    ends_line = chunk.endswith(b"\n")
+                    if (progress and at_line_start and ends_line and chunk.startswith(b"OEIS_EVENT ")
+                            and self._record_progress(job, chunk.removeprefix(b"OEIS_EVENT "))):
+                        continue
+                    at_line_start = ends_line
+                    remaining = MAX_OUTPUT - len(buffer)
+                    buffer.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        truncated.add(name)
 
         readers = [
             threading.Thread(target=read, args=("stdout", process.stdout), daemon=True),
@@ -230,7 +326,25 @@ class JobManager:
         process.wait()
         for reader in readers:
             reader.join()
-        return captured.get("stdout", ""), captured.get("stderr", ""), truncated[0]
+        return (
+            captured["stdout"].decode("utf-8", "replace"),
+            captured["stderr"].decode("utf-8", "replace"),
+            bool(truncated),
+        )
+
+    def _record_progress(self, job: dict, payload: bytes) -> bool:
+        try:
+            event = json.loads(payload)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(event, dict) or event.get("kind") not in ("stage_start", "stage_end"):
+            return False
+        stage = event.get("stage")
+        if not isinstance(stage, str) or not re.fullmatch(r"[a-z_]{1,32}", stage):
+            return False
+        with self.lock:
+            job["progress"] = {"kind": event["kind"], "stage": stage}
+        return True
 
     @staticmethod
     def _stop(process: subprocess.Popen, *, analyze: bool) -> None:
@@ -272,9 +386,12 @@ class JobManager:
             if job_id not in self.jobs:
                 raise KeyError(job_id)
             job = self.jobs[job_id]
-            if job["status"] != "running":
+            process = job["process"]
+            if (job["status"] != "running" or job.get("finalizing")
+                    or (process is not None and process.poll() is not None)):
                 return self._snapshot(job)
-            process = None if job["cancel_requested"] else job["process"]
+            if job["cancel_requested"]:
+                process = None
             job["cancel_requested"] = True
             analyze = job["command"] == "analyze"
             worker = self.workers.get(job_id)
@@ -310,18 +427,26 @@ def _status() -> dict:
 
 
 def make_handler(manager: JobManager):
+    # A same-origin CSRF token, not authentication against local processes.
+    token = secrets.token_urlsafe()
+
     class Handler(BaseHTTPRequestHandler):
-        server_version = "oeis-ui/1"
+        server_version = SERVER_VERSION
+        timeout = SOCKET_TIMEOUT
 
         def _allowed(self) -> bool:
-            host = self.headers.get("Host", "")
-            if _hostname(host) not in LOOPBACKS:
+            hosts = self.headers.get_all("Host", [])
+            origins = self.headers.get_all("Origin", [])
+            if len(hosts) != 1 or len(origins) > 1:
                 return False
-            origin = self.headers.get("Origin")
-            if not origin:
-                return True
-            parsed = urlsplit(origin)
-            return parsed.scheme == "http" and parsed.netloc.lower() == host.lower()
+            host = hosts[0].lower()
+            return bool(re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", host)) and (
+                not origins or origins[0].lower() == f"http://{host}"
+            )
+
+        def _has_token(self) -> bool:
+            provided = self.headers.get_all("X-OEIS-Token", [])
+            return len(provided) == 1 and secrets.compare_digest(provided[0].encode(), token.encode())
 
         def _json(self, code: int, payload) -> None:
             body = json.dumps(_json_safe(payload), separators=(",", ":"), allow_nan=False).encode()
@@ -349,15 +474,17 @@ def make_handler(manager: JobManager):
             self.wfile.write(body)
 
         def _job_id(self) -> str | None:
-            parts = urlsplit(self.path).path.strip("/").split("/")
+            parts = self.path.partition("?")[0].strip("/").split("/")
             return parts[2] if len(parts) == 3 and parts[:2] == ["api", "jobs"] else None
 
         def do_GET(self) -> None:
             if not self._allowed():
                 return self._json(403, {"error": "loopback Host and Origin required"})
-            path = urlsplit(self.path).path
+            path = self.path.partition("?")[0]
             if path in ASSETS:
                 return self._asset(*ASSETS[path])
+            if path == "/api/session":
+                return self._json(200, {"token": token})
             if path == "/api/status":
                 return self._json(200, _status())
             if path == "/api/jobs":
@@ -387,21 +514,27 @@ def make_handler(manager: JobManager):
         def do_POST(self) -> None:
             if not self._allowed():
                 return self._json(403, {"error": "loopback Host and Origin required"})
-            path = urlsplit(self.path).path.rstrip("/")
+            if not self._has_token():
+                return self._json(403, {"error": "workbench session token required"})
+            path = self.path.partition("?")[0].rstrip("/")
             investigation_path = path.split("/")[1:]
             investigation_route = investigation_path[:2] == ["api", "investigations"] and len(investigation_path) <= 3
             if path != "/api/jobs" and not investigation_route:
                 return self._json(404, {"error": "not found"})
             if self.headers.get_content_type() != "application/json":
                 return self._json(415, {"error": "application/json required"})
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0]):
                 return self._json(400, {"error": "invalid Content-Length"})
+            digits = lengths[0].lstrip("0")
+            length = int(digits or 0) if len(digits) <= len(str(MAX_BODY)) else MAX_BODY + 1
             if length <= 0 or length > MAX_BODY:
-                return self._json(413, {"error": "request body must be 1..65536 bytes"})
+                return self._json(413, {"error": f"request body must be 1..{MAX_BODY} bytes"})
             try:
-                payload = json.loads(self.rfile.read(length))
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    return self._json(400, {"error": "incomplete request body"})
+                payload = json.loads(body.decode("utf-8"))
                 if investigation_route:
                     if not isinstance(payload, dict):
                         raise ValueError("expected an object")
@@ -416,15 +549,15 @@ def make_handler(manager: JobManager):
                         raise ValueError("only analysis results can start an investigation")
                     return self._json(201, manager.investigations.create(job))
                 if not isinstance(payload, dict) or not isinstance(payload.get("command"), str):
-                    raise ValueError("body must contain command and args")
+                    raise TypeError("body must contain command and args")
                 job = manager.start(
                     payload["command"], payload.get("args", []),
                     investigation_id=payload.get("investigation_id"), parent_run_id=payload.get("parent_run_id"),
                 )
                 return self._json(202, job)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
                 return self._json(400, {"error": "invalid JSON"})
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 return self._json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 return self._json(409, {"error": str(exc)})
@@ -436,6 +569,8 @@ def make_handler(manager: JobManager):
         def do_DELETE(self) -> None:
             if not self._allowed():
                 return self._json(403, {"error": "loopback Host and Origin required"})
+            if not self._has_token():
+                return self._json(403, {"error": "workbench session token required"})
             job_id = self._job_id()
             if not job_id:
                 return self._json(404, {"error": "not found"})
@@ -471,8 +606,8 @@ def _open_browser(url: str) -> None:
                 )
             else:
                 webbrowser.open(url)
-        except Exception:
-            pass
+        except (OSError, webbrowser.Error):
+            return
 
     threading.Thread(target=open_url, daemon=False).start()
 
@@ -482,7 +617,7 @@ def _already_serving(host: str, port: int) -> bool:
     try:
         conn.request("GET", "/")
         response = conn.getresponse()
-        return response.status == 200 and response.getheader("Server", "").partition(" ")[0] == "oeis-ui/1"
+        return response.status == 200 and response.getheader("Server", "").partition(" ")[0] == SERVER_VERSION
     except (OSError, HTTPException):
         return False
     finally:

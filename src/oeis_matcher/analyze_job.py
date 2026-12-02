@@ -1,9 +1,10 @@
 """Supervise CLI / web Analyze outside the process doing the arithmetic."""
 
-import functools
+import json
 import multiprocessing as mp
 import os
 import signal
+import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager
@@ -13,7 +14,14 @@ from .combination_search import merge_combination_families
 from .models import AnalysisResult, Match
 
 
-def _work(writer, args, query, compute):
+def _clock():
+    # On Linux count time the machine spent asleep as well.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def _work(writer, args, query, compute, deadline_s):
     # A window search may spawn ripgrep. Stop the whole search, not just Python.
     if os.name == "posix":
         os.setpgid(0, 0)
@@ -26,7 +34,7 @@ def _work(writer, args, query, compute):
         writer.send(event)
 
     try:
-        writer.send(compute(args, query, emit))
+        writer.send(compute(args, query, emit, deadline_s=deadline_s, time_fn=_clock))
     except Exception as exc:  # noqa: BLE001 - propagate worker exceptions to the CLI
         writer.send(exc)
     finally:
@@ -63,11 +71,16 @@ def stop_requests():
 
 
 def supervise_analysis(args, query, compute, on_event, cancelled):
-    # On Linux the hour includes time the machine spent asleep.
-    clock = functools.partial(time.clock_gettime, time.CLOCK_BOOTTIME) if hasattr(time, "CLOCK_BOOTTIME") else time.monotonic
-    started = clock()
+    started = _clock()
     cap = args.total_max_time
-    deadline = None if cap is None else started + max(0.0, cap)
+    if cap is None:
+        deadline = soft_deadline = None
+    else:
+        cap = max(0.0, cap)
+        deadline = started + cap
+        # Engine deadlines share the supervisor's absolute clock and include
+        # startup. Leave additional room for checkpoint writes and IPC.
+        soft_deadline = deadline - min(1.0, cap / 2, max(0.05, cap * 0.05))
     partial = AnalysisResult(query.terms, [], [], [], [], diagnostics={})
     stage = "startup"
     limits = {
@@ -76,12 +89,15 @@ def supervise_analysis(args, query, compute, on_event, cancelled):
         "convolution": args.convolution_limit, "modclass": args.modclass,
     }
     expanded = []
+    publish_progress = os.environ.get("OEIS_WEB_PROGRESS") == "1"
 
     def key(match):
         return (match.id, match.match_type) if isinstance(match, Match) else match.expression
 
     def record(event):
         nonlocal stage, expanded
+        if publish_progress and event.kind in {"stage_start", "stage_end"}:
+            print("OEIS_EVENT " + json.dumps({"kind": event.kind, "stage": event.stage}), file=sys.stderr, flush=True)
         if event.kind == "stage_start":
             stage = event.stage
         field = _FIELDS.get(event.stage)
@@ -111,7 +127,7 @@ def supervise_analysis(args, query, compute, on_event, cancelled):
         on_event(event)
 
     reader, writer = mp.Pipe(duplex=False)
-    worker = mp.Process(target=_work, args=(writer, args, query, compute))
+    worker = mp.Process(target=_work, args=(writer, args, query, compute, soft_deadline))
 
     def reap():
         if worker.exitcode is None:
@@ -130,7 +146,7 @@ def supervise_analysis(args, query, compute, on_event, cancelled):
         writer.close()
         try:
             while not cancelled():
-                remaining = None if deadline is None else deadline - clock()
+                remaining = None if deadline is None else deadline - _clock()
                 if remaining is not None and remaining <= 0:
                     break
                 if not reader.poll(0.1 if remaining is None else min(0.1, remaining)):
@@ -164,9 +180,10 @@ def supervise_analysis(args, query, compute, on_event, cancelled):
         partial.combinations = [m for _, m in merge_combination_families(
             {"linear_pair": partial.combinations + expanded}, limit=args.combos,
         )]
-    partial.diagnostics.update(stop_reason="cancelled" if cancelled() else "time_limit", stopped_stage=stage)
-    if not cancelled():
+    was_cancelled = cancelled()
+    partial.diagnostics.update(stop_reason="cancelled" if was_cancelled else "time_limit", stopped_stage=stage)
+    if not was_cancelled:
         partial.diagnostics["time_budget_exhausted"] = True
     if args.timings:
-        partial.diagnostics["timings_ms"] = {"total_ms": (clock() - started) * 1000}
+        partial.diagnostics["timings_ms"] = {"total_ms": (_clock() - started) * 1000}
     return partial

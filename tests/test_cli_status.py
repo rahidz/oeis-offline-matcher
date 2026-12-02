@@ -5,6 +5,7 @@ from pathlib import Path
 
 from oeis_matcher.build_index import build_index
 from oeis_matcher.cli import main
+from oeis_matcher.search import search_catalog
 
 
 def test_cli_status_json_reports_missing_paths(tmp_path: Path, capsys):
@@ -39,6 +40,10 @@ def test_cli_status_refresh_if_stale_uses_local_sources(tmp_path: Path, capsys):
     names_src = src / "names.txt"
     stripped_src.write_text("A111111 1,2,3,4,5\n", encoding="utf-8")
     names_src.write_text("A111111 Demo\n", encoding="utf-8")
+    mirror = tmp_path / "mirror"
+    seq = mirror / "seq" / "A111"
+    seq.mkdir(parents=True)
+    (seq / "A111111.seq").write_text("%C A111111 A comment from the existing mirror.\n")
 
     out = tmp_path / "out"
     out.mkdir()
@@ -68,6 +73,8 @@ def test_cli_status_refresh_if_stale_uses_local_sources(tmp_path: Path, capsys):
             names_src.as_uri(),
             "--max-age-days",
             "30",
+            "--oeisdata",
+            str(mirror),
             "--refresh-if-stale",
             "--json",
         ]
@@ -80,6 +87,7 @@ def test_cli_status_refresh_if_stale_uses_local_sources(tmp_path: Path, capsys):
     assert refresh.get("ok") is True
     assert payload["ready"] is True
     assert db.exists()
+    assert search_catalog("comment:existing", db_path=db)["total"] == 1
 
 
 def test_cli_warns_on_stale_data_for_match(tmp_path: Path, capsys, monkeypatch):

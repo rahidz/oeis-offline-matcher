@@ -33,7 +33,7 @@ The engine emits ordered `AnalysisEvent` values for stage starts, matches, messa
 
 - `matcher.py`: indexed prefix/subsequence retrieval and exact verification.
 - `transform_search.py` / `transforms.py`: bounded transform-chain enumeration, domain guards, scoring, and symbolic explanations.
-- `candidates.py` / `discovery.py`: deterministic candidate buckets with provenance and optional SymPy discovery.
+- `candidates.py` / `discovery.py`: deterministic candidate buckets with provenance and optional native recurrence and polynomial probes.
 - `combination_search.py`: linear pair/triple, pointwise, convolution, mod-class, and expanded prefix-index algorithms.
 - `explanation_ranking.py`: symbolic de-duplication, family quotas, diversity, and final ranking.
 - `analysis.py`: shared stage scheduler and result assembly.

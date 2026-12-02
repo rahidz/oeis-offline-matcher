@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-discovery = ["sympy>=1.12"]
+discovery = []
 dev = ["jsonschema>=4.17", "pytest>=7.4", "ruff>=0.6"]
 
 [project.urls]

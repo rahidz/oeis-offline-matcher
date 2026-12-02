@@ -10,9 +10,16 @@ from typing import Callable, Iterable, List, Sequence, Tuple
 TransformFunc = Callable[[List[int]], List[int]]
 
 # Arithmetic chains can receive enormous *intermediate* values even when the
-# original query is small. The search sets this only for time-bounded runs.
+# original query is small. Search supplies a deadline check for each chain.
 _factorization_stop: ContextVar[Callable[[], bool] | None] = ContextVar("factorization_stop", default=None)
-FACTOR_TRIAL_DIVISOR_LIMIT = 20_001
+_SMALL_PRIMES = (
+    2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47,
+    53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+)
+# Sorenson and Webster, Strong Pseudoprimes to Twelve Prime Bases (2017),
+# https://doi.org/10.1090/mcom/3134
+_MILLER_RABIN_EXACT_LIMIT = 318_665_857_834_031_151_167_461
+_FACTOR_WORK_LIMIT = 160_000
 
 
 class _FactorizationSkipped(Exception):
@@ -34,11 +41,16 @@ class Transform:
     complexity: float = 1.0
 
     def apply(self, seq: List[int]) -> List[int]:
-        return self.func(seq)
+        try:
+            return self.func(seq)
+        except _FactorizationSkipped:
+            if _factorization_stop.get() is not None:
+                raise
+            return []
 
 
 def make_scale(k: int) -> Transform:
-    return Transform(name=f"scale({k})", func=lambda seq: [k * x for x in seq])
+    return Transform(name=f"scale({k})", func=lambda seq: [k * x for x in seq], complexity=0.6)
 
 
 def make_affine(k: int, b: int) -> Transform:
@@ -59,14 +71,14 @@ def make_shift(k: int) -> Transform:
         return seq[: len(seq) - trim]
 
     sign = f"+{k}" if k >= 0 else str(k)
-    return Transform(name=f"shift({sign})", func=_shift)
+    return Transform(name=f"shift({sign})", func=_shift, complexity=0.4)
 
 
 def diff_transform() -> Transform:
     def _diff(seq: List[int]) -> List[int]:
         return [seq[i + 1] - seq[i] for i in range(len(seq) - 1)]
 
-    return Transform(name="diff", func=_diff)
+    return Transform(name="diff", func=_diff, complexity=1.2)
 
 
 def diff_k_transform(k: int) -> Transform:
@@ -78,7 +90,7 @@ def diff_k_transform(k: int) -> Transform:
             out = [out[i + 1] - out[i] for i in range(len(out) - 1)]
         return out
 
-    return Transform(name=f"diff^{k}", func=_diffk)
+    return Transform(name=f"diff^{k}", func=_diffk, complexity=1.6)
 
 
 def partial_sum_transform() -> Transform:
@@ -90,7 +102,7 @@ def partial_sum_transform() -> Transform:
             out.append(s)
         return out
 
-    return Transform(name="partial_sum", func=_psum)
+    return Transform(name="partial_sum", func=_psum, complexity=1.1)
 
 
 def cumulative_product_transform() -> Transform:
@@ -102,11 +114,11 @@ def cumulative_product_transform() -> Transform:
             out.append(prod)
         return out
 
-    return Transform(name="cumprod", func=_cumprod)
+    return Transform(name="cumprod", func=_cumprod, complexity=1.8)
 
 
 def abs_transform() -> Transform:
-    return Transform(name="abs", func=lambda seq: [abs(x) for x in seq])
+    return Transform(name="abs", func=lambda seq: [abs(x) for x in seq], complexity=0.2)
 
 
 def alternating_sign_transform() -> Transform:
@@ -137,28 +149,29 @@ def gcd_normalize_transform() -> Transform:
             return list(seq)
         return [v // g for v in seq]
 
-    return Transform(name="gcd_norm", func=_gcd_norm)
+    return Transform(name="gcd_norm", func=_gcd_norm, complexity=0.3)
 
 
 def decimate_transform(c: int, d: int = 0) -> Transform:
+    """Take every c-th term starting at the nonnegative list index d."""
     def _dec(seq: List[int]) -> List[int]:
-        if c <= 0:
+        if c <= 0 or d < 0:
             return []
-        return [seq[c * n + d] for n in range((len(seq) - d + c - 1) // c) if c * n + d < len(seq)]
+        return seq[d::c]
 
-    return Transform(name=f"decimate({c},{d})", func=_dec)
+    return Transform(name=f"decimate({c},{d})", func=_dec, complexity=1.5)
 
 
 def reverse_transform() -> Transform:
-    return Transform(name="reverse", func=lambda seq: list(reversed(seq)))
+    return Transform(name="reverse", func=lambda seq: list(reversed(seq)), complexity=0.5)
 
 
 def even_terms_transform() -> Transform:
-    return Transform(name="even_terms", func=lambda seq: seq[0::2])
+    return Transform(name="even_terms", func=lambda seq: seq[0::2], complexity=0.8)
 
 
 def odd_terms_transform() -> Transform:
-    return Transform(name="odd_terms", func=lambda seq: seq[1::2])
+    return Transform(name="odd_terms", func=lambda seq: seq[1::2], complexity=0.8)
 
 
 def moving_sum_transform(window: int) -> Transform:
@@ -174,7 +187,7 @@ def popcount_transform() -> Transform:
     def _pc(seq: List[int]) -> List[int]:
         return [bin(abs(x)).count("1") for x in seq]
 
-    return Transform(name="popcount", func=_pc)
+    return Transform(name="popcount", func=_pc, complexity=1.2)
 
 
 def mod_transform(m: int) -> Transform:
@@ -183,14 +196,14 @@ def mod_transform(m: int) -> Transform:
             return []
         return [x % m for x in seq]
 
-    return Transform(name=f"mod({m})", func=_mod)
+    return Transform(name=f"mod({m})", func=_mod, complexity=0.9)
 
 
 def xor_index_transform() -> Transform:
     def _xor(seq: List[int]) -> List[int]:
         return [x ^ i for i, x in enumerate(seq)]
 
-    return Transform(name="xor_index", func=_xor)
+    return Transform(name="xor_index", func=_xor, complexity=1.3)
 
 
 def run_length_encode_transform() -> Transform:
@@ -210,13 +223,13 @@ def run_length_encode_transform() -> Transform:
         lengths.append(count)
         return lengths
 
-    return Transform(name="rle_len", func=_rle)
+    return Transform(name="rle_len", func=_rle, complexity=1.9)
 
 
 def run_length_decode_transform(max_len: int = 10000) -> Transform:
     """
     Decode sequence as length,value pairs: [l1,v1,l2,v2,...] -> v1 repeated l1 times, etc.
-    If input length is odd or lengths are negative, returns empty list.
+    Rejects odd input length, negative run lengths, or output longer than max_len.
     """
 
     def _rld(seq: List[int]) -> List[int]:
@@ -226,21 +239,13 @@ def run_length_decode_transform(max_len: int = 10000) -> Transform:
         for i in range(0, len(seq), 2):
             l = seq[i]
             v = seq[i + 1]
-            if l < 0:
+            if l < 0 or l > max_len - len(out):
                 return []
-            if l == 0:
-                continue
-            if l > max_len or len(out) > max_len:
-                return []
-            # guard against huge expansion
-            remaining = max_len - len(out)
-            to_add = min(l, remaining)
-            out.extend([v] * to_add)
-            if len(out) >= max_len:
-                return []
+            out.extend([v] * l)
         return out
 
-    return Transform(name="rle_dec", func=_rld)
+    return Transform(name="rle_dec", func=_rld, complexity=1.9)
+
 
 def concat_index_value_transform(base: int = 10) -> Transform:
     """
@@ -250,24 +255,19 @@ def concat_index_value_transform(base: int = 10) -> Transform:
     """
 
     def _concat(seq: List[int]) -> List[int]:
+        if base < 2:
+            return []
         out: List[int] = []
         for i, v in enumerate(seq, start=1):
-            sign = -1 if v < 0 else 1
             mag = abs(v)
-            out.append(sign * int(f"{_to_base(i, base)}{_to_base(mag, base)}", base))
+            place = base
+            while place <= mag:
+                place *= base
+            joined = i * place + mag
+            out.append(-joined if v < 0 else joined)
         return out
 
-    return Transform(name=f"concat(n,a_n,base{base})", func=_concat)
-
-
-def _to_base(num: int, base: int) -> str:
-    if num == 0:
-        return "0"
-    digits = []
-    while num > 0:
-        digits.append(int(num % base))
-        num //= base
-    return "".join(str(d) for d in reversed(digits))
+    return Transform(name=f"concat(n,a_n,base{base})", func=_concat, complexity=1.4)
 
 
 def binomial_transform() -> Transform:
@@ -329,26 +329,43 @@ def inverse_binomial_transform() -> Transform:
     )
 
 
+def _weighted_divisor_sums(seq: List[int]) -> List[int]:
+    out = [0] * len(seq)
+    for d in range(1, len(seq)):
+        contribution = d * seq[d]
+        if contribution:
+            for n in range(d, len(seq), d):
+                out[n] += contribution
+    return out
+
+
+def _mobius_divisor_sums(seq: List[int]) -> List[int]:
+    """Möbius inversion on indices 1..len(seq)-1; index 0 is unused."""
+    mu = [1] * len(seq)
+    is_prime = bytearray(b"\x01") * len(seq)
+    for p in range(2, len(seq)):
+        if not is_prime[p]:
+            continue
+        for n in range(p, len(seq), p):
+            is_prime[n] = 0
+            mu[n] = -mu[n]
+        for n in range(p * p, len(seq), p * p):
+            mu[n] = 0
+
+    out = [0] * len(seq)
+    for d in range(1, len(seq)):
+        if mu[d]:
+            for k, n in enumerate(range(d, len(seq), d), start=1):
+                out[n] += mu[d] * seq[k]
+    return out
+
+
 def euler_transform() -> Transform:
-    """
-    Euler transform for integer sequences (assuming a(0)=0 or not used). This simple version:
-    b_n = sum_{d|n} d * a_d
-    Note: limited to n >= 1 and requires len(seq) > n.
-    """
+    """Legacy `euler`: b(0)=a(0), b(n)=sum_{d|n} d*a(d) for n>=1."""
     def _et(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        L = len(seq)
-        out = [0] * L
-        out[0] = seq[0]
-        # For n>=1: b_n = sum_{d|n} d * a_d.
-        # Compute via a divisor-sieve accumulation (O(n log n)).
-        for d in range(1, L):
-            contrib = d * seq[d]
-            if contrib == 0:
-                continue
-            for n in range(d, L, d):
-                out[n] += contrib
+        out = _weighted_divisor_sums(seq)
+        if out:
+            out[0] = seq[0]
         return out
 
     return Transform(
@@ -366,7 +383,7 @@ def euler_ogf_transform() -> Transform:
     """
     Canonical Euler transform.
 
-    For input a(n) with n>=1, define:
+    The first input term a(0) is ignored; exponents start at a(1):
       C(n) = sum_{d|n} d*a(d),
       b(0)=1,
       n*b(n) = sum_{k=1..n} C(k)*b(n-k).
@@ -377,13 +394,7 @@ def euler_ogf_transform() -> Transform:
         if not seq:
             return []
         L = len(seq)
-        c = [0] * L
-        for d in range(1, L):
-            contrib = d * seq[d]
-            if contrib == 0:
-                continue
-            for n in range(d, L, d):
-                c[n] += contrib
+        c = _weighted_divisor_sums(seq)
 
         out = [0] * L
         out[0] = 1
@@ -411,28 +422,11 @@ def inverse_euler_ogf_transform() -> Transform:
     """
     Inverse canonical Euler transform.
 
-    Requires b(0)=1. Reconstructs C(n) via:
+    Requires b(0)=1. Returns the unused a(0) slot as 0. Reconstructs C(n) via:
       C(n) = n*b(n) - sum_{k=1..n-1} C(k)*b(n-k),
     then recovers a(n) by Möbius inversion:
       a(n) = (1/n) * sum_{d|n} mu(d)*C(n/d).
     """
-
-    def _mu(n: int) -> int:
-        n_abs = abs(n)
-        if n_abs == 1:
-            return 1
-        p = 0
-        d = 2
-        while d * d <= n_abs:
-            if n_abs % d == 0:
-                n_abs //= d
-                if n_abs % d == 0:
-                    return 0
-                p += 1
-            d += 1
-        if n_abs > 1:
-            p += 1
-        return -1 if (p % 2) else 1
 
     def _inv(seq: List[int]) -> List[int]:
         if not seq:
@@ -447,15 +441,11 @@ def inverse_euler_ogf_transform() -> Transform:
                 s -= c[k] * seq[n - k]
             c[n] = s
 
-        out = [0] * L
+        out = _mobius_divisor_sums(c)
         for n in range(1, L):
-            num = 0
-            for d in range(1, n + 1):
-                if n % d == 0:
-                    num += _mu(d) * c[n // d]
-            if num % n != 0:
+            out[n], rem = divmod(out[n], n)
+            if rem:
                 return []
-            out[n] = num // n
         return out
 
     return Transform(
@@ -514,22 +504,6 @@ def ogf_inverse_transform(max_terms: int = 256, max_abs: int = 10**12) -> Transf
     )
 
 
-def _poly_mul_trunc(p: List[int], q: List[int], degree: int) -> List[int]:
-    if not p or not q or degree < 0:
-        return []
-    out_len = min(len(p) + len(q) - 1, degree + 1)
-    out = [0] * out_len
-    for i, pi in enumerate(p):
-        if pi == 0:
-            continue
-        max_j = min(len(q) - 1, degree - i)
-        if max_j < 0:
-            continue
-        for j in range(max_j + 1):
-            out[i + j] += pi * q[j]
-    return out
-
-
 def series_reversion_transform(max_terms: int = 128, max_abs: int = 10**12) -> Transform:
     """
     Compositional inverse (series reversion): given F(x)=sum a_n x^n, find G(x)
@@ -538,43 +512,26 @@ def series_reversion_transform(max_terms: int = 128, max_abs: int = 10**12) -> T
     """
 
     def _revert(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        work = list(seq[:max_terms])
+        work = seq[:max_terms]
         L = len(work)
-        if L < 2:
-            return []
-        if work[0] != 0:
+        if L < 2 or work[0] != 0 or work[1] not in (-1, 1):
             return []
         a1 = work[1]
-        if a1 == 0:
-            return []
-        if 1 % a1 != 0:
-            return []
 
         out = [0] * L
-        out[1] = 1 // a1
-
-        # For n>=2: coefficient of x^n in F(G(x)) must be 0.
-        # Since G has no constant term, b_n appears linearly only in a1*G.
+        out[1] = a1
+        degree = max(k for k, coeff in enumerate(work) if coeff)
+        # powers[k][n] = [x^n]G^k. For k>=2, it depends only on coefficients
+        # of G below degree n, so each entry is computed just once.
+        powers = [[], out, *([0] * L for _ in range(2, degree + 1))]
         for n in range(2, L):
-            b = out[:n] + [0]
             known = 0
-            if n >= 2:
-                power = b[:]  # G^1
-                for k in range(2, n + 1):
-                    power = _poly_mul_trunc(power, b, n)
-                    if k >= L:
-                        break
-                    ak = work[k]
-                    if ak == 0:
-                        continue
-                    coeff_kn = power[n] if n < len(power) else 0
-                    known += ak * coeff_kn
-            num = -known
-            if num % a1 != 0:
-                return []
-            coeff = num // a1
+            for k in range(2, min(n, degree) + 1):
+                prev = powers[k - 1]
+                value = sum(out[j] * prev[n - j] for j in range(1, n - k + 2))
+                powers[k][n] = value
+                known += work[k] * value
+            coeff = -a1 * known
             if abs(coeff) > max_abs:
                 return []
             out[n] = coeff
@@ -591,40 +548,150 @@ def series_reversion_transform(max_terms: int = 128, max_abs: int = 10**12) -> T
     )
 
 
-def _stirling2_table(n_max: int) -> list[list[int]]:
-    s2 = [[0] * (n_max + 1) for _ in range(n_max + 1)]
-    s2[0][0] = 1
-    for n in range(1, n_max + 1):
-        for k in range(1, n + 1):
-            s2[n][k] = s2[n - 1][k - 1] + k * s2[n - 1][k]
-    return s2
+def _bareiss_diagonal(matrix: list[list[int]], *, row_swaps: bool = False) -> Iterable[int]:
+    """Generate leading minors without pivoting, or just the final one with it."""
+    size = len(matrix)
+    previous, sign = 1, 1
+    should_stop = _factorization_stop.get()
+    for k in range(size):
+        if should_stop is not None and should_stop():
+            raise _TransformDeadlineReached
+        if not matrix[k][k] and row_swaps:
+            pivot_row = next((i for i in range(k + 1, size) if matrix[i][k]), None)
+            if pivot_row is not None:
+                matrix[k], matrix[pivot_row] = matrix[pivot_row], matrix[k]
+                sign = -sign
+        pivot = matrix[k][k]
+        if not pivot:
+            yield 0
+            return
+        if not row_swaps or k == size - 1:
+            yield sign * pivot
+        for i in range(k + 1, size):
+            for j in range(k + 1, size):
+                matrix[i][j] = (pivot * matrix[i][j] - matrix[i][k] * matrix[k][j]) // previous
+        previous = pivot
 
 
-def _stirling1_signed_table(n_max: int) -> list[list[int]]:
-    s1 = [[0] * (n_max + 1) for _ in range(n_max + 1)]
-    s1[0][0] = 1
-    for n in range(1, n_max + 1):
-        for k in range(1, n + 1):
-            s1[n][k] = s1[n - 1][k - 1] - (n - 1) * s1[n - 1][k]
-    return s1
+def hankel_transform(max_terms: int = 24) -> Transform:
+    """Leading Hankel determinants of orders n=1,2,..., using 2*n-1 terms."""
+    def _hankel(seq: List[int]) -> List[int]:
+        count = min(max_terms, (len(seq) + 1) // 2)
+        # Large minors require large, exact intermediate integers. Stop at
+        # the largest leading minor within the precision budget.
+        bits = 0
+        for i in range(2 * count - 1):
+            bits = max(bits, seq[i].bit_length())
+            if ((i + 1) // 2 + 1) * bits > 3072:
+                count = (i + 1) // 2
+                break
+        if count < 1:
+            return []
+        out = list(_bareiss_diagonal([seq[i:i + count] for i in range(count)]))
+        # A vanishing pivot stops the common pass, but a larger minor can
+        # still be nonzero. Pivot within each remaining minor.
+        for n in range(len(out) + 1, count + 1):
+            out.extend(_bareiss_diagonal([seq[i:i + n] for i in range(n)], row_swaps=True))
+        return out
+
+    return Transform(name="hankel", func=_hankel, invertible=False, risk="high", complexity=2.5)
+
+
+def _integral_unit_series(seq: List[int]) -> List[int]:
+    if not seq or not seq[0]:
+        return []
+    leading = seq[0]
+    out = []
+    for v in seq:
+        quotient, remainder = divmod(v, leading)
+        if remainder:
+            return []
+        out.append(quotient)
+    return out
+
+
+def _fraction_coefficients(seq: List[int], *, jacobi: bool) -> tuple[List[int], List[int]]:
+    numerator = _integral_unit_series(seq)
+    denominator = [1] + [0] * (len(numerator) - 1)
+    linear, fractions = [], []
+    while len(numerator) > 1:
+        # Normalize the moments to P/Q, with P(0)=Q(0)=1. The next tail
+        # is (P-Q)/(c*x*P) for an S-fraction, or
+        # (P-Q-alpha*x*P)/(beta*x^2*P) for a J-fraction.
+        if jacobi:
+            alpha = numerator[1] - denominator[1]
+            linear.append(alpha)
+            if len(numerator) == 2:
+                break
+            remainder = [
+                numerator[i] - denominator[i] - alpha * numerator[i - 1]
+                for i in range(2, len(numerator))
+            ]
+        else:
+            remainder = [numerator[i] - denominator[i] for i in range(1, len(numerator))]
+        fractions.append(remainder[0])
+        if remainder[0] == 0:
+            return ([], []) if any(remainder) else (linear, fractions)
+        denominator = numerator[:len(remainder)]
+        numerator = _integral_unit_series(remainder)
+        if not numerator:
+            return [], []
+    return linear, fractions
+
+
+def s_fraction_transform(max_input_terms: int = 64) -> Transform:
+    """Return integer c1,c2,... of A(x)/a(0) = 1/(1-c1*x/(1-...))."""
+    return Transform(
+        name="s_fraction",
+        func=lambda seq: _fraction_coefficients(seq[:max_input_terms], jacobi=False)[1],
+        invertible=False, risk="high", complexity=2.6,
+    )
+
+
+def j_fraction_transform(coefficients: str = "alpha", max_input_terms: int = 64) -> Transform:
+    """Integers alpha(0..), or beta(1..), from 1/(1-alpha(0)*x-beta(1)*x^2/(1-...))."""
+    if coefficients not in {"alpha", "beta"}:
+        raise ValueError("J-fraction coefficients must be 'alpha' or 'beta'")
+    index = int(coefficients == "beta")
+    return Transform(
+        name=f"j_fraction_{coefficients}",
+        func=lambda seq: _fraction_coefficients(seq[:max_input_terms], jacobi=True)[index],
+        invertible=False, risk="high", complexity=2.7,
+    )
+
+
+def _stirling_rows(length: int, first_kind: bool) -> Iterable[list[int]]:
+    row = [1]
+    if length:
+        yield row
+    for n in range(1, length):
+        if first_kind:
+            row = [0, *(row[k - 1] - (n - 1) * row[k] for k in range(1, n)), 1]
+        else:
+            row = [0, *(row[k - 1] + k * row[k] for k in range(1, n)), 1]
+        yield row
+
+
+@lru_cache(maxsize=8)
+def _stirling_table(length: int, first_kind: bool) -> tuple[list[int], ...]:
+    return tuple(_stirling_rows(length, first_kind))
+
+
+def _apply_stirling(seq: List[int], first_kind: bool) -> List[int]:
+    # Cache the sizes repeated in transform chains, without retaining big tables.
+    rows = (
+        _stirling_table(len(seq), first_kind)
+        if len(seq) <= 128 else _stirling_rows(len(seq), first_kind)
+    )
+    return [sum(coeff * value for coeff, value in zip(row, seq)) for row in rows]
 
 
 def stirling2_transform() -> Transform:
     """b(n)=sum_{k=0..n} S(n,k)*a(k), where S are Stirling numbers of 2nd kind."""
 
-    def _s2t(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        n_max = len(seq) - 1
-        s2 = _stirling2_table(n_max)
-        out = [0] * len(seq)
-        for n in range(len(seq)):
-            out[n] = sum(s2[n][k] * seq[k] for k in range(n + 1))
-        return out
-
     return Transform(
         name="stirling2",
-        func=_s2t,
+        func=lambda seq: _apply_stirling(seq, first_kind=False),
         invertible=True,
         domain="int",
         risk="medium",
@@ -636,19 +703,9 @@ def stirling2_transform() -> Transform:
 def inverse_stirling2_transform() -> Transform:
     """Inverse of `stirling2` using signed Stirling numbers of first kind."""
 
-    def _inv_s2(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        n_max = len(seq) - 1
-        s1 = _stirling1_signed_table(n_max)
-        out = [0] * len(seq)
-        for n in range(len(seq)):
-            out[n] = sum(s1[n][k] * seq[k] for k in range(n + 1))
-        return out
-
     return Transform(
         name="inv_stirling2",
-        func=_inv_s2,
+        func=lambda seq: _apply_stirling(seq, first_kind=True),
         invertible=True,
         domain="int",
         risk="medium",
@@ -660,19 +717,9 @@ def inverse_stirling2_transform() -> Transform:
 def stirling1_transform() -> Transform:
     """b(n)=sum_{k=0..n} s(n,k)*a(k), signed Stirling numbers of first kind."""
 
-    def _s1t(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        n_max = len(seq) - 1
-        s1 = _stirling1_signed_table(n_max)
-        out = [0] * len(seq)
-        for n in range(len(seq)):
-            out[n] = sum(s1[n][k] * seq[k] for k in range(n + 1))
-        return out
-
     return Transform(
         name="stirling1",
-        func=_s1t,
+        func=lambda seq: _apply_stirling(seq, first_kind=True),
         invertible=True,
         domain="int",
         risk="medium",
@@ -684,19 +731,9 @@ def stirling1_transform() -> Transform:
 def inverse_stirling1_transform() -> Transform:
     """Inverse of `stirling1` using Stirling numbers of second kind."""
 
-    def _inv_s1(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        n_max = len(seq) - 1
-        s2 = _stirling2_table(n_max)
-        out = [0] * len(seq)
-        for n in range(len(seq)):
-            out[n] = sum(s2[n][k] * seq[k] for k in range(n + 1))
-        return out
-
     return Transform(
         name="inv_stirling1",
-        func=_inv_s1,
+        func=lambda seq: _apply_stirling(seq, first_kind=False),
         invertible=True,
         domain="int",
         risk="medium",
@@ -708,104 +745,151 @@ def inverse_stirling1_transform() -> Transform:
 def mobius_transform() -> Transform:
     """
     Möbius transform (Dirichlet inverse of constant-1 under convolution):
-    b_n = sum_{d|n} mu(n/d) * a_d, with 1-based indexing on n.
-    For n=0 (index 0), returns a_0 unchanged.
+    b_n = sum_{d|n} mu(n/d) * a_d. The first list term is a(1), as
+    opposed to the Euler transforms, where the first list term is a(0).
     """
 
-    def _mu(n: int) -> int:
-        # simple integer Möbius function
-        n_abs = abs(n)
-        if n_abs == 1:
-            return 1
-        p = 0
-        d = 2
-        while d * d <= n_abs:
-            if n_abs % d == 0:
-                n_abs //= d
-                if n_abs % d == 0:
-                    return 0
-                p += 1
-            d += 1
-        if n_abs > 1:
-            p += 1
-        return -1 if (p % 2) else 1
-
     def _mob(seq: List[int]) -> List[int]:
-        if not seq:
-            return []
-        out: List[int] = []
-        # index i corresponds to n = i+1
-        out.append(seq[0])
-        for i in range(1, len(seq)):
-            n = i + 1
-            s = 0
-            for d in range(1, n + 1):
-                if n % d == 0 and d - 1 < len(seq):
-                    s += _mu(n // d) * seq[d - 1]
-            out.append(s)
-        return out
+        return _mobius_divisor_sums([0, *seq])[1:]
 
-    return Transform(name="mobius", func=_mob)
-
-
-def _is_prime_64(n: int) -> bool:
-    # All callers have already removed factors through 97. The first 12
-    # prime bases make Miller–Rabin deterministic below 2**64.
-    odd, shifts = n - 1, 0
-    while odd % 2 == 0:
-        odd //= 2
-        shifts += 1
-    for base in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        x = pow(base, odd, n)
-        if x in (1, n - 1):
-            continue
-        for _ in range(shifts - 1):
-            x = x * x % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return Transform(name="mobius", func=_mob, complexity=1.7)
 
 
 def _factor(m: int, should_stop: Callable[[], bool] | None = None) -> dict[int, int] | None:
-    factors: dict[int, int] = {}
-    if m <= 1:
-        return factors
-    if should_stop is not None and should_stop():
+    """Factor exactly, or return None when the deterministic work budget runs out."""
+    if m > 1 and should_stop is not None and should_stop():
         raise _TransformDeadlineReached
-    d = 2
-    last_primality_test = None
-    while d * d <= m:
-        if d >= 101 and m < 2**64 and m != last_primality_test:
-            if _is_prime_64(m):
-                break
-            last_primality_test = m
-        if should_stop is not None:
-            if d % 512 == 3 and should_stop():
-                raise _TransformDeadlineReached
-            if d > FACTOR_TRIAL_DIVISOR_LIMIT:
-                return None
-        while m % d == 0:
-            power = factors[d] = factors.get(d, 0) + 1
-            m //= d
-            if should_stop is not None and power % 256 == 0 and should_stop():
-                raise _TransformDeadlineReached
-        d += 1 if d == 2 else 2  # skip even numbers after 2
-    if m > 1:
-        factors[m] = factors.get(m, 0) + 1
-    return factors
+    remaining = _FACTOR_WORK_LIMIT
+
+    def spend(n: int, operations: int = 1) -> None:
+        nonlocal remaining
+        if should_stop is not None and should_stop():
+            raise _TransformDeadlineReached
+        remaining -= operations * ((n.bit_length() + 63) // 64) ** 2
+        if remaining < 0:
+            raise _FactorizationSkipped
+
+    def is_prime(n: int) -> bool:
+        # Small primes were removed. A Miller–Rabin failure proves compositeness.
+        shifts = ((n - 1) & (1 - n)).bit_length() - 1
+        odd = (n - 1) >> shifts
+        for base in _SMALL_PRIMES[:12]:
+            spend(n, n.bit_length())
+            x = pow(base, odd, n)
+            if x in (1, n - 1):
+                continue
+            for _ in range(shifts - 1):
+                x = x * x % n
+                if x == n - 1:
+                    break
+            else:
+                return False
+        if n < _MILLER_RABIN_EXACT_LIMIT:
+            return True
+
+        # Above the proven Miller–Rabin range, certify using n-1 (Pocklington).
+        # Its prime factors must themselves have been proved with the same budget.
+        unproved = set(split(n - 1))
+        for base in range(2, 18):
+            spend(n, n.bit_length())
+            if pow(base, n - 1, n) != 1:
+                return False
+            for p in sorted(unproved):
+                spend(n, n.bit_length())
+                if math.gcd(pow(base, (n - 1) // p, n) - 1, n) == 1:
+                    unproved.remove(p)
+            if not unproved:
+                return True
+        raise _FactorizationSkipped
+
+    def rho(n: int) -> int:
+        # Brent's batched cycle detection with fixed restarts, not random guesses.
+        for c in (1, 3, 5, 7):
+            y, radius = 2, 1
+            while radius <= 16_384:
+                x = y
+                spend(n, radius)
+                for _ in range(radius):
+                    y = (y * y + c) % n
+                for start in range(0, radius, 32):
+                    count = min(32, radius - start)
+                    spend(n, 2 * count)
+                    backup, product = y, 1
+                    for _ in range(count):
+                        y = (y * y + c) % n
+                        product = product * (x - y) % n
+                    divisor = math.gcd(product, n)
+                    if divisor > 1:
+                        break
+                if divisor == n:
+                    # A batch included multiple factors; replay it one step at a time.
+                    spend(n, count)
+                    for _ in range(count):
+                        backup = (backup * backup + c) % n
+                        divisor = math.gcd(x - backup, n)
+                        if 1 < divisor < n:
+                            return divisor
+                    break
+                if divisor > 1:
+                    return divisor
+                radius *= 2
+        raise _FactorizationSkipped
+
+    def split(value: int) -> dict[int, int]:
+        factors: dict[int, int] = {}
+        pending = [(value, 1)]
+        while pending:
+            n, multiplicity = pending.pop()
+            if n <= 1:
+                continue
+            if n % 2 == 0:
+                exponent = (n & -n).bit_length() - 1
+                factors[2] = factors.get(2, 0) + multiplicity * exponent
+                n >>= exponent
+                if n == 1:
+                    continue
+            spend(n)
+            for p in _SMALL_PRIMES[1:]:
+                if p * p > n:
+                    break
+                if n % p:
+                    continue
+                exponent = 0
+                while n % p == 0:
+                    if exponent % 32 == 0:
+                        spend(n, 32)
+                    n //= p
+                    exponent += 1
+                factors[p] = factors.get(p, 0) + multiplicity * exponent
+            if n == 1:
+                continue
+            if n > _SMALL_PRIMES[-1] ** 2:
+                root = math.isqrt(n)
+                if root * root == n:
+                    pending.append((root, 2 * multiplicity))
+                    continue
+                if not is_prime(n):
+                    divisor = rho(n)
+                    pending.extend(((divisor, multiplicity), (n // divisor, multiplicity)))
+                    continue
+            factors[n] = factors.get(n, 0) + multiplicity
+        return factors
+
+    try:
+        return split(m)
+    except _FactorizationSkipped:
+        return None
 
 
 @lru_cache(maxsize=2048)
-def _factor_bounded(m: int) -> dict[int, int] | None:
+def _factor_cached(m: int) -> dict[int, int] | None:
     return _factor(m, _factorization_stop.get())
 
 
 def _factor_abs(n: int) -> dict[int, int]:
-    """Return the exact factors of |n|, or abort this time-bounded chain."""
+    """Return exact factors of |n|, or abort the chain."""
     m = abs(n)
-    factors = _factor(m) if _factorization_stop.get() is None else _factor_bounded(m)
+    factors = _factor_cached(m) if m.bit_length() <= 512 else _factor(m, _factorization_stop.get())
     if factors is None:
         raise _FactorizationSkipped
     return factors
@@ -823,7 +907,7 @@ def omega_transform() -> Transform:
             out.append(len(factors))
         return out
 
-    return Transform(name="omega", func=_omega)
+    return Transform(name="omega", func=_omega, complexity=1.3)
 
 
 def big_omega_transform() -> Transform:
@@ -838,7 +922,7 @@ def big_omega_transform() -> Transform:
             out.append(sum(factors.values()))
         return out
 
-    return Transform(name="bigomega", func=_big)
+    return Transform(name="bigomega", func=_big, complexity=1.3)
 
 
 def tau_transform() -> Transform:
@@ -859,7 +943,7 @@ def tau_transform() -> Transform:
                 out.append(d)
         return out
 
-    return Transform(name="tau", func=_tau)
+    return Transform(name="tau", func=_tau, complexity=1.3)
 
 
 def sigma_transform() -> Transform:
@@ -880,7 +964,7 @@ def sigma_transform() -> Transform:
                 out.append(s)
         return out
 
-    return Transform(name="sigma", func=_sigma)
+    return Transform(name="sigma", func=_sigma, complexity=1.3)
 
 
 def phi_transform() -> Transform:
@@ -902,7 +986,7 @@ def phi_transform() -> Transform:
             out.append(phi_val)
         return out
 
-    return Transform(name="phi", func=_phi)
+    return Transform(name="phi", func=_phi, complexity=1.3)
 
 
 def vp_transform(p: int) -> Transform:
@@ -1089,7 +1173,7 @@ def v2_transform() -> Transform:
             out.append(e)
         return out
 
-    return Transform(name="v2", func=_v2)
+    return Transform(name="v2", func=_v2, complexity=1.3)
 
 
 def square_index_transform() -> Transform:
@@ -1104,7 +1188,7 @@ def square_index_transform() -> Transform:
             n += 1
         return out
 
-    return Transform(name="index_square", func=_sq)
+    return Transform(name="index_square", func=_sq, complexity=1.1)
 
 
 def prime_index_transform() -> Transform:
@@ -1137,7 +1221,7 @@ def prime_index_transform() -> Transform:
             n += 1
         return out
 
-    return Transform(name="prime_index", func=_prime_index)
+    return Transform(name="prime_index", func=_prime_index, complexity=1.1)
 
 
 def pow2_index_transform() -> Transform:
@@ -1152,7 +1236,7 @@ def pow2_index_transform() -> Transform:
             idx <<= 1
         return out
 
-    return Transform(name="index_pow2", func=_pow2)
+    return Transform(name="index_pow2", func=_pow2, complexity=1.1)
 
 
 def factorial_index_transform() -> Transform:
@@ -1169,7 +1253,7 @@ def factorial_index_transform() -> Transform:
             fact *= n
         return out
 
-    return Transform(name="index_factorial", func=_fact)
+    return Transform(name="index_factorial", func=_fact, complexity=1.1)
 
 
 def triangular_index_transform() -> Transform:
@@ -1285,16 +1369,15 @@ def ratio_int_transform() -> Transform:
 
 def digit_sum_transform(base: int = 10) -> Transform:
     def _ds(seq: List[int]) -> List[int]:
+        if base < 2:
+            return []
         out = []
         for x in seq:
             v = abs(x)
             s = 0
-            if v == 0:
-                out.append(0)
-                continue
             while v > 0:
-                s += v % base
-                v //= base
+                v, digit = divmod(v, base)
+                s += digit
             out.append(s)
         return out
 
@@ -1318,7 +1401,7 @@ def log_transform(base: float) -> Transform:
         return out
 
     label = "loge" if abs(base - math.e) < 1e-9 else f"log{int(base)}" if float(base).is_integer() else f"log{base:g}"
-    return Transform(name=label, func=_log)
+    return Transform(name=label, func=_log, complexity=1.5)
 
 
 def exp_transform(base: float, *, max_mag: float = 1e12) -> Transform:
@@ -1341,7 +1424,7 @@ def exp_transform(base: float, *, max_mag: float = 1e12) -> Transform:
         return out
 
     label = f"exp{int(base)}" if float(base).is_integer() else f"exp{base:g}"
-    return Transform(name=label, func=_exp)
+    return Transform(name=label, func=_exp, complexity=1.8)
 
 
 def default_transforms(
@@ -1403,6 +1486,9 @@ def default_transforms(
     allow_squarefree: bool = False,
     allow_liouville: bool = False,
     allow_ratio_int: bool = False,
+    allow_hankel: bool = False,
+    allow_s_fraction: bool = False,
+    allow_j_fraction: bool = False,
 ) -> List[Transform]:
     transforms: List[Transform] = []
     # Affine (k,b) including pure scale
@@ -1489,6 +1575,12 @@ def default_transforms(
         transforms.append(ogf_inverse_transform())
     if allow_series_reversion:
         transforms.append(series_reversion_transform())
+    if allow_hankel:
+        transforms.append(hankel_transform())
+    if allow_s_fraction:
+        transforms.append(s_fraction_transform())
+    if allow_j_fraction:
+        transforms.extend((j_fraction_transform("alpha"), j_fraction_transform("beta")))
     if allow_omega:
         transforms.append(omega_transform())
     if allow_bigomega:
@@ -1635,7 +1727,7 @@ def describe_chain(chain: Sequence[Transform]) -> tuple[str, str]:
             human_parts.append("Inverse binomial transform")
             latex_parts.append("\\mathrm{InvBinomial}")
         elif name == "euler":
-            human_parts.append("Euler transform")
+            human_parts.append("Euler weighted divisor sums")
             latex_parts.append("\\mathrm{Euler}")
         elif name == "euler_ogf":
             human_parts.append("Canonical Euler transform (OGF product)")
@@ -1661,6 +1753,16 @@ def describe_chain(chain: Sequence[Transform]) -> tuple[str, str]:
         elif name == "series_reversion":
             human_parts.append("Compositional inverse (series reversion)")
             latex_parts.append("\\mathrm{SeriesRev}")
+        elif name == "hankel":
+            human_parts.append("Hankel determinants")
+            latex_parts.append("\\mathrm{Hankel}")
+        elif name == "s_fraction":
+            human_parts.append("Stieltjes continued fraction coefficients")
+            latex_parts.append("\\mathrm{SFrac}")
+        elif name.startswith("j_fraction_"):
+            coefficient = name.removeprefix("j_fraction_")
+            human_parts.append(f"Jacobi continued fraction {coefficient} coefficients")
+            latex_parts.append(f"\\mathrm{{JFrac}}_{{\\{coefficient}}}")
         elif name in ("omega", "bigomega", "tau", "sigma", "phi", "v2"):
             human_parts.append(name)
             latex_parts.append(f"\\mathrm{{{name}}}")

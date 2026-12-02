@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .bfiles import DEFAULT_BFILE_ROOTS, LocalBFiles
 from .config import load_config
-from .search import SELECT, _connect, _record, _source, _where
+from .search import SELECT, _catalog_query, _connect, _record
 from .serialization import SCHEMA_VERSION
 from .transforms import (
     alternating_sign_transform,
@@ -236,7 +236,6 @@ def research_opportunities(
         raise ValueError("limit must be 1..50 and scan_limit must be 1..10000")
     if before is not None and not _ID.fullmatch(before):
         raise ValueError("before must be an A-number")
-    where, params = _where(query)
     oeisdata = Path(oeisdata)
     db_path = Path(db_path or load_config()["paths"]["db"])
     result = {
@@ -245,7 +244,7 @@ def research_opportunities(
     }
     with closing(_connect(db_path)) as conn:
         conn.execute("BEGIN")
-        source, _ = _source(conn)
+        source, where, params, _, _ = _catalog_query(conn, query)
         roots = DEFAULT_BFILE_ROOTS if oeisdata == DEFAULT_OEISDATA else (oeisdata / "files",)
         bfiles = LocalBFiles(manifest_db=None, files_roots=roots, should_stop=should_stop)
         for current in KINDS if kind == "all" else (kind,):

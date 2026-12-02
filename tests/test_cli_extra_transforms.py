@@ -1,4 +1,4 @@
-from oeis_matcher.cli import _parse_extra_transforms
+from oeis_matcher.presets import _parse_extra_transforms
 
 
 def test_parse_extra_transforms_supports_new_families():

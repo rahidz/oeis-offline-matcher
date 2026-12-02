@@ -1,7 +1,9 @@
 import subprocess
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -80,7 +82,8 @@ def test_sync_force_redownload(tmp_path: Path):
 def test_remote_download_identifies_the_client(tmp_path: Path, monkeypatch):
     seen = []
 
-    def respond(request):
+    def respond(request, *, timeout):
+        assert timeout > 0
         seen.append(request)
         return BytesIO(b"snapshot")
 
@@ -97,7 +100,7 @@ def test_failed_force_download_preserves_existing_snapshot(tmp_path: Path, monke
     dest = tmp_path / "snapshot.gz"
     dest.write_bytes(b"known-good")
 
-    def fail(_url):
+    def fail(_url, *, timeout):
         raise OSError("offline")
 
     monkeypatch.setattr(urllib.request, "urlopen", fail)
@@ -109,7 +112,23 @@ def test_failed_force_download_preserves_existing_snapshot(tmp_path: Path, monke
         raise AssertionError("expected the simulated download to fail")
 
     assert dest.read_bytes() == b"known-good"
-    assert not dest.with_suffix(".gz.tmp").exists()
+    assert not list(tmp_path.glob(".snapshot.gz.*.tmp"))
+
+
+def test_concurrent_unforced_downloads_publish_only_once(tmp_path, monkeypatch):
+    ready = Barrier(2, timeout=5)
+
+    def respond(_request, *, timeout):
+        ready.wait()
+        return BytesIO(b"snapshot")
+
+    monkeypatch.setattr(urllib.request, "urlopen", respond)
+    dest = tmp_path / "snapshot.gz"
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: download_file("https://example.invalid/snapshot.gz", dest), range(2)))
+    assert sorted(result["status"] for result in results) == ["downloaded", "skipped"]
+    assert dest.read_bytes() == b"snapshot"
+    assert not list(tmp_path.glob(".snapshot.gz.*.tmp"))
 
 
 def test_failed_clone_leaves_no_partial_destination(tmp_path: Path, monkeypatch):
@@ -153,7 +172,10 @@ def test_force_clone_replaces_only_after_clone_succeeds(tmp_path: Path, monkeypa
     dest.mkdir()
     (dest / "snapshot").write_text("old", encoding="utf-8")
 
-    def succeed(command, **_kwargs):
+    def succeed(command, **kwargs):
+        assert command[4] == "--"
+        assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
+        assert kwargs["timeout"] > 0
         assert (dest / "snapshot").read_text(encoding="utf-8") == "old"
         clone = Path(command[-1])
         clone.mkdir()
@@ -180,6 +202,28 @@ def test_clone_recovers_destination_from_interrupted_publish(tmp_path: Path, mon
     assert stats["status"] == "skipped"
     assert (dest / "snapshot").read_text(encoding="utf-8") == "known-good"
     assert not (tmp_path / ".oeisdata.clone-tmp").exists()
+
+
+def test_concurrent_unforced_clones_use_distinct_stages(tmp_path, monkeypatch):
+    ready = Barrier(2, timeout=5)
+    dest = tmp_path / "oeisdata"
+    stages = []
+
+    def succeed(command, **kwargs):
+        stage = Path(command[-1])
+        stage.mkdir()
+        (stage / "snapshot").write_text("mirror", encoding="utf-8")
+        stages.append(stage)
+        ready.wait()
+        return subprocess.CompletedProcess(command, 0, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", succeed)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: clone_oeisdata_repo(dest), range(2)))
+    assert len(set(stages)) == 2
+    assert sorted(result["status"] for result in results) == ["cloned", "skipped"]
+    assert (dest / "snapshot").read_text(encoding="utf-8") == "mirror"
+    assert not list(tmp_path.glob(".oeisdata.clone-*"))
 
 
 def test_sync_clone_oeisdata_and_keywords(tmp_path: Path):

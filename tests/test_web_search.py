@@ -44,6 +44,6 @@ def test_search_form_cli_contract():
     assert "search" in COMMANDS & JSON_COMMANDS
     assert parser.positional
     assert parser.rank_options == ["balanced", "discovery", "notability"]
-    assert set(parser.flags) == {"--rank", "--limit", "--offset", "--db"}
+    assert set(parser.flags) == {"--rank", "--limit", "--offset"}
     assert parser.flags["--offset"]["value"] == "0"
     assert {"polyomino", "keyword: more", "1,1,2,3", "*"} <= set(parser.samples)

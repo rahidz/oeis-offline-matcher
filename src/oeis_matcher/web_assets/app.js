@@ -39,6 +39,10 @@
   });
 
   async function request(path, options = {}) {
+    if (options.method === "POST" || options.method === "DELETE") {
+      const { token } = await request("/api/session");
+      options = { ...options, headers: { ...options.headers, "X-OEIS-Token": token } };
+    }
     const response = await fetch(path, { cache: "no-store", ...options });
     const text = await response.text();
     let payload = null;
@@ -133,7 +137,7 @@
       const checkpoint = $('[data-flag="--checkpoint"]', form);
       checkpoint.setCustomValidity("");
       if ($('[data-flag="--resume"]', form)?.checked && !checkpoint.value.trim()) {
-        checkpoint.setCustomValidity("Choose a checkpoint path before resuming.");
+        checkpoint.setCustomValidity("Choose a checkpoint name before resuming.");
         checkpoint.reportValidity();
         return false;
       }
@@ -175,7 +179,9 @@
     } else {
       $("#cancel-job").disabled = false;
       const elapsed = Math.max(0, Math.floor((Date.now() - Date.parse(job.started_at || job.created_at)) / 1000));
-      $("#job-detail").textContent = `${elapsed}s elapsed`;
+      const stage = job.progress?.stage.replaceAll("_", " ");
+      const activity = stage && (job.progress.kind === "stage_end" ? `Finished ${stage}` : `Running ${stage}`);
+      $("#job-detail").textContent = activity ? `${activity} · ${elapsed}s elapsed` : `${elapsed}s elapsed`;
     }
   }
 
@@ -652,6 +658,9 @@
     $("#save-investigation").hidden = !(job.command === "analyze" && hasResults &&
       Array.isArray(job.output?.query) && (!job.investigation_id || job.investigation_save_error));
     renderCards(job.output, stopped);
+    if (job.output_truncated) {
+      $("#result-cards").prepend(node("p", "warning-item", "Output was truncated. Reduce the result or term preview limits for a full report."));
+    }
     renderDiagnostics(job);
     const raw = outputText(job);
     $("#raw-output").textContent = `${raw || "(no stdout)"}${job.stderr ? `\n\nstderr:\n${job.stderr}` : ""}`;

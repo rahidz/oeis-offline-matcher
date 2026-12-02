@@ -5,30 +5,36 @@ from __future__ import annotations
 import heapq
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
-import urllib.request
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
-from . import USER_AGENT
+from .file_io import staged_path
+from .sync import download_file
 
 BFILE_SCHEMA_VERSION = 3
+_VALUE_SEARCH_REVISION = "2"
+_SEQUENCE_ID = re.compile(r"A[0-9]{6}")
 _CANONICAL_NAME = re.compile(r"^b([0-9]{6})\.txt$", re.IGNORECASE)
 _AUXILIARY_NAME = re.compile(r"^b[0-9]{6}_.+\.txt$", re.IGNORECASE)
+_CANONICAL_GLOB = "b[0-9][0-9][0-9][0-9][0-9][0-9].txt"
+_BFILE_GLOB = "[bB]*.[tT][xX][tT]"
 
 
 def bfile_url(seq_id: str, *, base_url: str = "https://oeis.org") -> str:
-    return f"{base_url.rstrip('/')}/{seq_id}/b{seq_id[1:]}.txt"
+    return f"{base_url.rstrip('/')}/{seq_id}/{bfile_relpath(seq_id).name}"
 
 
 def bfile_relpath(seq_id: str) -> Path:
+    if not _SEQUENCE_ID.fullmatch(seq_id):
+        raise ValueError(f"invalid OEIS sequence ID: {seq_id!r}")
     return Path(f"A{seq_id[1:4]}") / f"b{seq_id[1:]}.txt"
 
 
@@ -48,28 +54,24 @@ def fetch_bfiles(
     base_url: str = "https://oeis.org",
 ) -> dict:
     dest_root = Path(dest_root)
+    targets = [(seq_id, dest_root / bfile_relpath(seq_id)) for seq_id in seq_ids]
+    resolved_root = dest_root.resolve()
     rows: list[dict] = []
     downloaded = skipped = failed = 0
-    for seq_id in seq_ids:
-        dest = dest_root / bfile_relpath(seq_id)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists() and not force and not _is_lfs_pointer(dest):
-            skipped += 1
-            rows.append({"id": seq_id, "status": "skipped", "path": str(dest)})
-            continue
-
+    for seq_id, dest in targets:
         url = bfile_url(seq_id, base_url=base_url)
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request) as response, tmp.open("wb") as output:
-                shutil.copyfileobj(response, output, length=64 * 1024)
-            tmp.replace(dest)
-            downloaded += 1
-            rows.append({"id": seq_id, "status": "downloaded", "path": str(dest), "url": url, "bytes": dest.stat().st_size})
-        except Exception as exc:
+            if not dest.resolve().is_relative_to(resolved_root):
+                raise ValueError("b-file destination is outside the requested root")
+            result = download_file(url, dest, force=force or _is_lfs_pointer(dest))
+            if result["status"] == "skipped":
+                skipped += 1
+                rows.append({"id": seq_id, "status": "skipped", "path": str(dest)})
+            else:
+                downloaded += 1
+                rows.append({"id": seq_id, "status": "downloaded", "path": str(dest), "url": url, "bytes": result["bytes"]})
+        except (OSError, ValueError, RuntimeError) as exc:
             failed += 1
-            tmp.unlink(missing_ok=True)
             rows.append({"id": seq_id, "status": "failed", "path": str(dest), "url": url, "error": str(exc)})
 
     return {
@@ -86,7 +88,7 @@ def iter_bfile_paths(files_root: Path) -> Iterator[tuple[str, Path]]:
     files_root = Path(files_root)
     if not files_root.exists():
         return
-    for path in files_root.rglob("b*.txt"):
+    for path in files_root.rglob(_BFILE_GLOB):
         match = _CANONICAL_NAME.fullmatch(path.name)
         if match:
             yield f"A{match.group(1)}", path
@@ -100,7 +102,7 @@ def _metadata(conn: sqlite3.Connection, key: str, default: str | None = None) ->
 def init_bfile_db(db_path: Path, *, rebuild: bool = False) -> None:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         version = None
         if "bfile_meta" in tables:
@@ -169,17 +171,15 @@ def build_bfile_index(files_root: Path, db_path: Path, *, rebuild: bool = False)
         return _build_bfile_index(files_root, db_path, rebuild=False)
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{db_path.name}.", suffix=".tmp", dir=db_path.parent)
-    os.close(fd)
-    temporary = Path(name)
-    try:
-        result = _build_bfile_index(files_root, temporary, rebuild=True)
-        result["db"] = str(db_path)
-        temporary.replace(db_path)
-        return result
-    finally:
-        for suffix in ("", "-journal", "-shm", "-wal"):
-            Path(f"{temporary}{suffix}").unlink(missing_ok=True)
+    with staged_path(db_path) as temporary:
+        try:
+            result = _build_bfile_index(files_root, temporary, rebuild=True)
+            result["db"] = str(db_path)
+            temporary.replace(db_path)
+            return result
+        finally:
+            for suffix in ("-journal", "-shm", "-wal"):
+                Path(f"{temporary}{suffix}").unlink(missing_ok=True)
 
 
 def _build_bfile_index(files_root: Path, db_path: Path, *, rebuild: bool) -> dict:
@@ -187,7 +187,7 @@ def _build_bfile_index(files_root: Path, db_path: Path, *, rebuild: bool) -> dic
 
     canonical: dict[str, tuple[Path, str, int, int]] = {}
     auxiliary_ignored = auxiliary_bytes = duplicate_canonical = 0
-    for path in files_root.rglob("b*.txt"):
+    for path in files_root.rglob(_BFILE_GLOB):
         match = _CANONICAL_NAME.fullmatch(path.name)
         if not match:
             if _AUXILIARY_NAME.fullmatch(path.name):
@@ -206,7 +206,7 @@ def _build_bfile_index(files_root: Path, db_path: Path, *, rebuild: bool) -> dic
                 continue
         canonical[seq_id] = row
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         existing = {
             str(seq_id): (str(relpath), int(size), int(mtime), str(status))
             for seq_id, relpath, size, mtime, status in conn.execute(
@@ -258,7 +258,6 @@ def _build_bfile_index(files_root: Path, db_path: Path, *, rebuild: bool) -> dic
             "last_indexed_utc": datetime.now(timezone.utc).isoformat(),
         }
         conn.executemany("INSERT OR REPLACE INTO bfile_meta(key, value) VALUES (?, ?)", values.items())
-        conn.commit()
 
     return {
         "schema_version": BFILE_SCHEMA_VERSION,
@@ -290,7 +289,57 @@ def _value_pattern(value: int) -> str:
         token = rf"\+?0*{value}"
     else:
         token = rf"-0*{-value}"
-    return rf"^[[:space:]]*[+-]?[0-9]+[[:space:]]+{token}(?:[[:space:]]|$)"
+    return rf"^[[:space:]]*([+-]?[0-9]+)[[:space:]]+{token}(?:[[:space:]]|$)"
+
+
+def _scan_value_hits(
+    files_root: Path, value: int, allowed: dict[str, str], threads: int, max_time_s: float | None,
+) -> dict[str, tuple[int, int, str]]:
+    command = [
+        "rg", "--no-config", "--text", "--no-ignore", "--hidden", "--color", "never",
+        "--heading", "--null", "--line-number", "--no-column", "--with-filename",
+        "--only-matching", "--replace", "$1",
+        "--threads", str(max(0, int(threads))), "--iglob", _CANONICAL_GLOB,
+        _value_pattern(value), str(files_root),
+    ]
+    deadline = None if max_time_s is None else time.perf_counter() + max_time_s
+    best: dict[str, tuple[int, int, str]] = {}
+    with tempfile.TemporaryFile() as stdout:
+        try:
+            process = subprocess.run(command, stdout=stdout, stderr=subprocess.PIPE, timeout=max_time_s, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"b-file scan exceeded {max_time_s:g}s; no partial cache was written") from exc
+        if process.returncode not in (0, 1):
+            raise RuntimeError(os.fsdecode(process.stderr).strip() or f"ripgrep exited {process.returncode}")
+        stdout.seek(0)
+        header = True
+        for line in stdout:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise TimeoutError(f"b-file scan exceeded {max_time_s:g}s; no partial cache was written")
+            if header:
+                # The filename heading ends with NUL, not a newline; match
+                # lines contain only the line number and captured index.
+                fragments = [line]
+                while b"\0" not in fragments[-1]:
+                    fragments.append(next(stdout))
+                filename, line = b"".join(fragments).split(b"\0", 1)
+                relpath = Path(os.fsdecode(filename)).relative_to(files_root).as_posix()
+                seq_id = allowed.get(relpath)
+                header = False
+            elif line == b"\n":
+                header = True
+                continue
+            if seq_id is None:
+                continue
+            try:
+                line_text, n_text = line.split(b":", 1)
+                line_number, n = int(line_text), int(n_text)
+            except ValueError:
+                continue
+            old = best.get(seq_id)
+            if old is None or (abs(n), n, line_number) < (abs(old[0]), old[0], old[1]):
+                best[seq_id] = n, line_number, relpath
+    return best
 
 
 def _ranked_hits(
@@ -302,7 +351,7 @@ def _ranked_hits(
 ) -> list[dict]:
     attached = bool(oeis_db and Path(oeis_db).exists())
     if attached:
-        conn.execute("ATTACH DATABASE ? AS oeis_main", (str(Path(oeis_db)),))
+        conn.execute("ATTACH DATABASE ? AS oeis_main", (Path(oeis_db).resolve().as_uri() + "?mode=ro",))
         sql = """
             SELECT h.seq_id, h.n, h.line_number, h.relpath, s.name, s.keywords,
                    4 * (instr(',' || coalesce(s.keywords, '') || ',', ',core,') > 0)
@@ -354,11 +403,20 @@ def search_bfile_index(
     value_txt = str(int(str(value).strip()))
     limit = max(1, int(limit))
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         generation = int(_metadata(conn, "generation", "0") or 0)
-        files_root = Path(_metadata(conn, "files_root", "") or "")
-        if not files_root.exists():
-            raise FileNotFoundError(f"b-file corpus missing: {files_root}")
+        root = _metadata(conn, "files_root")
+        if root is None or not (files_root := Path(root)).is_dir():
+            raise FileNotFoundError(f"b-file corpus missing: {root}")
+        if _metadata(conn, "value_search_revision") != _VALUE_SEARCH_REVISION:
+            conn.execute("BEGIN IMMEDIATE")
+            if _metadata(conn, "value_search_revision") != _VALUE_SEARCH_REVISION:
+                conn.execute("DELETE FROM bfile_search_hits")
+                conn.execute("DELETE FROM bfile_searches")
+                conn.execute(
+                    "INSERT OR REPLACE INTO bfile_meta(key, value) VALUES ('value_search_revision', ?)",
+                    (_VALUE_SEARCH_REVISION,),
+                )
         if refresh_cache:
             conn.execute("DELETE FROM bfile_search_hits WHERE value = ? AND generation = ?", (value_txt, generation))
             conn.execute("DELETE FROM bfile_searches WHERE value = ? AND generation = ?", (value_txt, generation))
@@ -367,50 +425,14 @@ def search_bfile_index(
             (value_txt, generation),
         ).fetchone()
         cached = cached_row is not None
+        if not cached:
+            allowed = dict(conn.execute("SELECT relpath, seq_id FROM bfiles WHERE status = 'ok'"))
 
     if not cached:
         started = time.perf_counter()
-        command = [
-            "rg",
-            "--text",
-            "--color",
-            "never",
-            "--no-heading",
-            "--line-number",
-            "--max-count",
-            "1",
-            "--threads",
-            str(max(0, int(threads))),
-            "--glob",
-            "b[0-9][0-9][0-9][0-9][0-9][0-9].txt",
-            _value_pattern(int(value_txt)),
-            str(files_root),
-        ]
-        try:
-            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=max_time_s)
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"b-file scan exceeded {max_time_s:g}s; no partial cache was written") from exc
-        if process.returncode not in (0, 1):
-            raise RuntimeError(process.stderr.strip() or f"ripgrep exited {process.returncode}")
-
-        best: dict[str, tuple[int, int, str]] = {}
-        for line in process.stdout.splitlines():
-            try:
-                path_text, line_text, content = line.split(":", 2)
-                path = Path(path_text)
-                match = _CANONICAL_NAME.fullmatch(path.name)
-                parts = content.split()
-                if not match or len(parts) < 2 or int(parts[1]) != int(value_txt):
-                    continue
-                seq_id = f"A{match.group(1)}"
-                candidate = (int(parts[0]), int(line_text), path.relative_to(files_root).as_posix())
-                old = best.get(seq_id)
-                if old is None or (abs(candidate[0]), candidate[0]) < (abs(old[0]), old[0]):
-                    best[seq_id] = candidate
-            except (ValueError, OSError):
-                continue
+        best = _scan_value_hits(files_root, int(value_txt), allowed, threads, max_time_s)
         scan_seconds = time.perf_counter() - started
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO bfile_search_hits(
@@ -426,12 +448,11 @@ def search_bfile_index(
                 "INSERT OR REPLACE INTO bfile_searches(value, generation, total, scan_seconds, searched_utc) VALUES (?, ?, ?, ?, ?)",
                 (value_txt, generation, len(best), scan_seconds, datetime.now(timezone.utc).isoformat()),
             )
-            conn.commit()
         total = len(best)
     else:
         total, scan_seconds = int(cached_row[0]), float(cached_row[1])
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(_read_only(db_path)) as conn:
         matches = _ranked_hits(conn, value_txt, generation, limit, oeis_db)
     return {
         "schema_version": 1,
@@ -503,31 +524,49 @@ class LocalBFiles:
         self.manifest_db = manifest_db
         self.files_roots = tuple(Path(root) for root in files_roots)
         self.should_stop = should_stop or (lambda: False)
+        self._manifest_paths: dict[str, tuple[Path, Path] | None] = {}
         self._paths: dict[str, Path | None] = {}
         self._rows: dict[str, tuple[int, int, dict[int, int | None]]] = {}
         self._origins: dict[tuple[str, int | None, tuple[int, ...]], int | None] = {}
 
     def path(self, seq_id: str) -> Path | None:
-        if seq_id in self._paths:
-            return self._paths[seq_id]
-        if not re.fullmatch(r"A[0-9]{6}", seq_id):
-            return None
-        relpath = bfile_relpath(seq_id)
-        candidates = [root / relpath for root in self.files_roots]
+        if seq_id not in self._paths:
+            if not _SEQUENCE_ID.fullmatch(seq_id):
+                return None
+            if self.should_stop():
+                raise TimeoutError("b-file lookup timed out")
+            self.prefetch_paths((seq_id,))
+            relpath = bfile_relpath(seq_id)
+            candidates = [root / relpath for root in self.files_roots]
+            if pair := self._manifest_paths[seq_id]:
+                root, path = pair
+                if path.resolve().is_relative_to(root):
+                    candidates.insert(0, path)
+            self._paths[seq_id] = next((p for p in candidates if p.is_file() and not _is_lfs_pointer(p)), None)
+        return self._paths[seq_id]
+
+    def prefetch_paths(self, seq_ids: Collection[str]) -> None:
+        missing = list(dict.fromkeys(
+            seq_id for seq_id in seq_ids if seq_id not in self._manifest_paths and _SEQUENCE_ID.fullmatch(seq_id)
+        ))
+        if not missing:
+            return
+        self._manifest_paths.update(dict.fromkeys(missing))
         if self.manifest_db is not None and Path(self.manifest_db).is_file():
             try:
                 with closing(_read_only(Path(self.manifest_db))) as conn:
-                    row = conn.execute(
-                        "SELECT relpath FROM bfiles WHERE seq_id = ? AND status = 'ok'", (seq_id,)
-                    ).fetchone()
-                    root = _metadata(conn, "files_root")
-                    if row and root:
-                        candidates.insert(0, Path(root) / row[0])
+                    if root := _metadata(conn, "files_root"):
+                        resolved_root = Path(root).resolve()
+                        for start in range(0, len(missing), 500):
+                            batch = missing[start:start + 500]
+                            placeholders = ",".join("?" for _ in batch)
+                            for seq_id, relpath in conn.execute(
+                                f"SELECT seq_id, relpath FROM bfiles WHERE status = 'ok' AND seq_id IN ({placeholders})",
+                                batch,
+                            ):
+                                self._manifest_paths[seq_id] = resolved_root, Path(root) / relpath
             except sqlite3.Error:
                 pass  # A local file can still be used without a manifest.
-        path = next((p for p in candidates if p.is_file() and not _is_lfs_pointer(p)), None)
-        self._paths[seq_id] = path
-        return path
 
     def _interval(self, seq_id: str, start: int, end: int) -> dict[int, int | None]:
         path = self.path(seq_id)
@@ -538,14 +577,15 @@ class LocalBFiles:
             return previous[2]
         values: dict[int, int | None] = {}
         try:
-            for n, token, _line in _bfile_rows(path, self.should_stop):
-                if n >= end:
-                    break
-                if n >= start:
-                    try:
-                        values[n] = int(token) if token is not None else None
-                    except ValueError:
-                        values[n] = None  # Outside Python's integer digit limit.
+            with closing(_bfile_rows(path, self.should_stop)) as rows:
+                for n, token, _line in rows:
+                    if n >= end:
+                        break
+                    if n >= start:
+                        try:
+                            values[n] = int(token) if token is not None else None
+                        except ValueError:
+                            values[n] = None  # Outside Python's integer digit limit.
         except TimeoutError:
             raise
         except OSError:
@@ -589,11 +629,15 @@ class LocalBFiles:
                 return None
             return first[0]
         if not terms:
-            return offset
-        data = self._interval(seq_id, offset, offset + len(terms))
-        if any(n in data and data[n] != term for n, term in enumerate(terms, offset)):
             return None
-        return offset
+        data = self._interval(seq_id, offset, offset + len(terms))
+        overlap = False
+        for n, term in enumerate(terms, offset):
+            if n in data:
+                if data[n] != term:
+                    return None
+                overlap = True
+        return offset if overlap else None
 
 
 def _window_positions(
@@ -604,18 +648,19 @@ def _window_positions(
     matched = 0
     previous_n: int | None = None
     lines = [0] * width
-    for row, (n, value, line) in enumerate(_bfile_rows(path, should_stop)):
-        if previous_n is not None and n != previous_n + 1:
-            matched = 0
-        previous_n = n
-        lines[row % width] = line
-        while matched and value != tokens[matched]:
-            matched = failure[matched - 1]
-        if value == tokens[matched]:
-            matched += 1
-            if matched == width:
-                yield n - width + 1, lines[(row + 1) % width]
+    with closing(_bfile_rows(path, should_stop)) as rows:
+        for row, (n, value, line) in enumerate(rows):
+            if previous_n is not None and n != previous_n + 1:
+                matched = 0
+            previous_n = n
+            lines[row % width] = line
+            while matched and value != tokens[matched]:
                 matched = failure[matched - 1]
+            if value == tokens[matched]:
+                matched += 1
+                if matched == width:
+                    yield n - width + 1, lines[(row + 1) % width]
+                    matched = failure[matched - 1]
 
 
 def search_bfile_windows(
@@ -666,7 +711,7 @@ def search_bfile_windows(
         timeout = deadline - time.perf_counter() if deadline is not None else None
         command = [
             "rg", "--no-config", "--text", "--files-with-matches", "--null", "--no-ignore", "--hidden",
-            "--threads", str(max(0, threads)), "--iglob", "b[0-9][0-9][0-9][0-9][0-9][0-9].txt",
+            "--threads", str(max(0, threads)), "--iglob", _CANONICAL_GLOB,
             _value_pattern(anchor), str(files_root),
         ]
         try:
@@ -687,48 +732,41 @@ def search_bfile_windows(
             failure[j] = matched
         total = 0
 
-        def occurrences(catalog: sqlite3.Connection | None) -> Iterator[dict]:
+        select = "SELECT b.seq_id, b.relpath, NULL, NULL FROM bfiles b"
+        if oeis_db and Path(oeis_db).is_file():
+            conn.execute("ATTACH DATABASE ? AS catalog", (Path(oeis_db).resolve().as_uri() + "?mode=ro",))
+            columns = {row[1] for row in conn.execute("PRAGMA catalog.table_info(sequences)")}
+            if {"name", "keywords"} <= columns:
+                select = """SELECT b.seq_id, b.relpath, s.name, s.keywords FROM bfiles b
+                            LEFT JOIN catalog.sequences s ON s.id = b.seq_id"""
+
+        def occurrences() -> Iterator[dict]:
             nonlocal total
-            for raw_path in process.stdout.split(b"\0"):
-                if not raw_path:
-                    continue
+            paths = (
+                Path(os.fsdecode(raw_path)).relative_to(files_root).as_posix()
+                for raw_path in process.stdout.split(b"\0") if raw_path
+            )
+            while batch := list(islice(paths, 500)):
                 if should_stop():
                     raise TimeoutError(f"b-file window search exceeded {max_time_s:g}s")
-                path = Path(os.fsdecode(raw_path))
-                match = _CANONICAL_NAME.fullmatch(path.name)
-                if not match:
-                    continue
-                seq_id = f"A{match[1]}"
-                if seq_id in excluded:
-                    continue
-                relpath = path.relative_to(files_root).as_posix()
-                if not conn.execute(
-                    "SELECT 1 FROM bfiles WHERE seq_id = ? AND relpath = ? AND status = 'ok'",
-                    (seq_id, relpath),
-                ).fetchone():
-                    continue
-                info = catalog.execute(
-                    "SELECT name, keywords FROM sequences WHERE id = ?", (seq_id,)
-                ).fetchone() if catalog else None
-                name, keywords_raw = info or (None, None)
-                keywords = keywords_raw.split(",") if keywords_raw else []
-                popularity = sum(weight for term, weight in (("core", 4), ("nice", 2), ("easy", 1)) if term in keywords)
-                for n, line in _window_positions(path, tokens, failure, should_stop):
-                    total += 1
-                    yield {
-                        "id": seq_id, "n": n, "start_index": n, "end_n": n + len(terms) - 1, "length": len(terms),
-                        "line": line, "path": relpath, "name": name, "keywords": keywords, "popularity": popularity,
-                    }
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(f"{select} WHERE b.status = 'ok' AND b.relpath IN ({placeholders})", batch)
+                for seq_id, relpath, name, keywords_raw in rows:
+                    if seq_id in excluded:
+                        continue
+                    keywords = keywords_raw.split(",") if keywords_raw else []
+                    popularity = sum(weight for term, weight in (("core", 4), ("nice", 2), ("easy", 1)) if term in keywords)
+                    for n, line in _window_positions(files_root / relpath, tokens, failure, should_stop):
+                        total += 1
+                        yield {
+                            "id": seq_id, "n": n, "start_index": n, "end_n": n + len(terms) - 1, "length": len(terms),
+                            "line": line, "path": relpath, "name": name, "keywords": keywords, "popularity": popularity,
+                        }
 
         def rank(row: dict) -> tuple:
             return -row["popularity"], abs(row["n"]), row["n"], row["id"], row["line"]
 
-        if oeis_db and Path(oeis_db).is_file():
-            with closing(_read_only(Path(oeis_db))) as catalog:
-                columns = {row[1] for row in catalog.execute("PRAGMA table_info(sequences)")}
-                matches = heapq.nsmallest(limit, occurrences(catalog if {"name", "keywords"} <= columns else None), key=rank)
-        else:
-            matches = heapq.nsmallest(limit, occurrences(None), key=rank)
+        matches = heapq.nsmallest(limit, occurrences(), key=rank)
 
     return {
         "schema_version": 1,

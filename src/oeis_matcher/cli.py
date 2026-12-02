@@ -5,195 +5,48 @@ import json
 import sys
 import sqlite3
 from pathlib import Path
-import math
 import os
 import shlex
+import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
 
-PRESETS = {
-    "fast": {
-        "max_depth": 1,
-        "limit": 5,
-        "tlimit": 5,
-        "scale_values": "-2,-1,2",
-        "shift_values": "1",
-        "beta_values": "",
-        "decimate": "",
-        "extra_transforms": "",
-        "similar": 0,
-        "combos": 0,
-        "transform_min_score": 0.0,
-        "transform_max_complexity": None,
-        "combo_candidates": 20,
-        "combo_coeffs": "-2,-1,1,2",
-        "combo_max_shift": 0,
-        "combo_max_checks": 100000,
-        "combo_max_time": 2.0,
-        "transform_max_time": 2.0,
-        "exact_max_time": 2.0,
-        "similarity_max_time": 1.0,
-        "candidate_max_time": 1.0,
-        "combo_candidate_max_time": 1.0,
-        "total_max_time": 10.0,
-        # combo subcommand aliases
-        "coeffs": "-2,-1,1,2",
-        "candidates": 20,
-        "max_shift": 0,
-        "max_shift_back": 0,
-        "max_checks": 100000,
-        "max_time": 2.0,
-        "triples": 0,
-        "triple_candidates": 15,
-        "triple_max_checks": 120000,
-        "triple_max_time": 2.0,
-        "combo_unfiltered": False,
-        "combo_expanded": False,
-        "combo_expanded_max_time": 0.0,
-        "combo_expanded_anchors": 0,
-        "modclass": 0,
-        "modclass_moduli": "2,3",
-        "modclass_max_time": 0.0,
-        # combo subcommand expanded triple/pair fallback
-        "expanded": False,
-        "expanded_max_time": 0.0,
-        "expanded_anchors": 0,
-        "stream": False,
-    },
-    "deep": {
-        "max_depth": 2,
-        "limit": 15,
-        "tlimit": 60,
-        "scale_values": "-4,-3,-2,-1,2,3,4",
-        "shift_values": "1,2,3",
-        "beta_values": "-1,1",
-        "decimate": "2,3:1",
-        "extra_transforms": "diff2,cumprod,reverse,evenodd,movsum2,binomial,movsum3",
-        "similar": 10,
-        "combos": 10,
-        "transform_min_score": 0.6,
-        "transform_max_complexity": 5.5,
-        "combo_candidates": 60,
-        "combo_coeffs": "-3,-2,-1,1,2,3",
-        "combo_max_shift": 2,
-        "combo_max_checks": 400000,
-        "combo_max_time": 30.0,
-        "transform_max_time": 30.0,
-        "exact_max_time": 10.0,
-        "similarity_max_time": 10.0,
-        "candidate_max_time": 15.0,
-        "combo_candidate_max_time": 15.0,
-        "total_max_time": 120.0,
-        # combo subcommand aliases
-        "coeffs": "-3,-2,-1,1,2,3",
-        "candidates": 60,
-        "max_shift": 2,
-        "max_shift_back": 0,
-        "max_checks": 400000,
-        "max_time": 30.0,
-        "triples": 4,
-        "triple_candidates": 30,
-        "triple_max_checks": 350000,
-        "triple_max_time": 30.0,
-        "combo_unfiltered": False,
-        "combo_expanded": False,
-        "combo_expanded_max_time": 0.0,
-        "combo_expanded_anchors": 0,
-        "modclass": 0,
-        "modclass_moduli": "2,3",
-        "modclass_max_time": 0.0,
-        # combo subcommand expanded triple/pair fallback
-        "expanded": False,
-        "expanded_max_time": 0.0,
-        "expanded_anchors": 0,
-        "stream": False,
-    },
-    "max": {
-        # “Find all the things”: wide transform search + combos/triples, generous caps and long timeouts.
-        "max_depth": 2,
-        "limit": 25,
-        "tlimit": 80,
-        "scale_values": "-5,-4,-3,-2,-1,2,3,4,5",
-        "shift_values": "-1,1,2,3,4",
-        "beta_values": "-3,-2,-1,1,2,3",
-        "decimate": "2,3:1,4:1",
-        "extra_transforms": (
-            "diff2,cumprod,altsign,reverse,evenodd,movsum2,movsum3,movsum4,"
-            "binomial,invbinomial,euler,eulerogf,inveulerogf,stirling1,stirling2,"
-            "invstirling1,invstirling2,ogfinv,seriesrev,mobius,digitsum10,popcount,"
-            "mod2,xorindex,rle,rledec,concat,log2,loge,exp2,omega,bigomega,tau,sigma,"
-            "phi,v2,vp3,vp5,lpf,gpf,rad,squarefree,liouville,ratioint,indexsquare,"
-            "primeindex,indexpow2,indexfactorial,indextri,indexfib,indexpowk3,indexpowk4"
-        ),
-        "similar": 20,
-        "combos": 20,
-        "transform_min_score": 0.8,
-        "transform_max_complexity": 7.0,
-        "combo_candidates": 250,
-        "combo_coeffs": "-5,-4,-3,-2,-1,1,2,3,4,5",
-        "combo_max_shift": 5,
-        # Allow a small amount of backward shift for combo discovery (enables
-        # identities like Lucas from shifted Fibonacci without exploding search).
-        "combo_max_shift_back": 1,
-        "combo_max_checks": 2_000_000,
-        "combo_max_time": 1800.0,
-        "transform_max_time": 1800.0,
-        "exact_max_time": 120.0,
-        "similarity_max_time": 180.0,
-        "candidate_max_time": 300.0,
-        "combo_candidate_max_time": 300.0,
-        "total_max_time": 3600.0,
-        # combo subcommand aliases
-        "coeffs": "-5,-4,-3,-2,-1,1,2,3,4,5",
-        "candidates": 250,
-        "max_shift": 5,
-        "max_shift_back": 1,
-        "max_checks": 2_000_000,
-        "max_time": 1800.0,
-        "triples": 10,
-        "triple_candidates": 200,
-        "triple_max_checks": 2_000_000,
-        "triple_max_time": 1800.0,
-        # Enable per-component transforms in combo/pointwise/convolution searches.
-        # This is still bounded by time/check caps and tends to surface useful
-        # “explain the sequence” decompositions.
-        "component_transforms": "id,diff,partial_sum",
-        "combo_component_transforms": "id,diff,partial_sum",
-        # For combinations, also try an expanded (DB-wide prefix index) triple search.
-        # This is slower than the normal candidate-pool approach but catches cases where
-        # components don't resemble the query.
-        "combo_unfiltered": True,
-        "combo_expanded": True,
-        "combo_expanded_max_time": 1800.0,
-        "combo_expanded_anchors": 800,
-        # Mod-class (interleave) decompositions a(mn+r)=X_r(n+s_r).
-        "modclass": 10,
-        "modclass_moduli": "2,3",
-        "modclass_max_time": 3.0,
-        # Optional symbolic/numeric candidate discovery (combo/analyze).
-        "discovery": True,
-        "discovery_limit": 16,
-        "discovery_max_time": 3.0,
-        "discovery_tools": "sympy",
-        "combo_discovery": True,
-        "combo_discovery_limit": 16,
-        "combo_discovery_max_time": 3.0,
-        "combo_discovery_tools": "sympy",
-        "wide_prefilter": True,
-        "combo_wide_prefilter": True,
-        # combo subcommand expanded triple/pair fallback
-        "expanded": True,
-        "expanded_max_time": 1800.0,
-        "expanded_anchors": 800,
-        "stream": True,
-        # Pointwise + convolution combo search (analyze pipeline)
-        "pointwise_ops": "mul,gcd,lcm",
-        "pointwise_limit": 10,
-        "convolution_ops": "cauchy,dirichlet",
-        "convolution_limit": 5,
-    },
-}
+from .combination_search import (
+    merge_combination_families,
+    search_two_sequence_combinations,
+    search_two_sequence_combinations_expanded,
+    search_three_sequence_combinations,
+    search_three_sequence_combinations_expanded,
+    search_mod_class_combinations,
+    search_pointwise_two_sequence_combinations,
+    search_pointwise_two_sequence_combinations_expanded,
+    resolve_component_transforms,
+)
+from .config import load_config
+from .convolution_probe import search_convolutions
+from .analysis import (
+    AnalysisEvent,
+    AnalysisOptions,
+    attach_candidate_provenance as _attach_combo_candidate_provenance,
+    run_analysis,
+)
+from .build_index import build_index
+from .matcher import match_exact_db
+from .models import CombinationMatch, Match, MatchEvidence, SequenceRecord
+from .serialization import SCHEMA_VERSION, combination_to_dict, format_coefficient as _fmt_coeff_json, match_to_dict
+from .ranking import rank_candidates_for_query
+from .candidates import get_candidate_bucket
+from .query import QueryParseError, parse_oeis_ids as _parse_oeis_ids, parse_query
+from .transform_search import search_transform_matches
+from .transforms import default_transforms
+from .sync import DEFAULT_NAMES_URL, DEFAULT_OEISDATA_REPO, DEFAULT_STRIPPED_URL, sync_data
+from .storage import ensure_db_indexes, get_sequence_by_id, iter_sequences
+from .freshness import build_status_report, update_build_metadata, update_sync_metadata
+from .explanation_ranking import parse_family_quotas
+from .bfiles import build_bfile_index, fetch_bfiles, search_bfile_index, search_bfile_windows
+from . import __version__
+from .presets import PRESETS, _parse_int_list, transform_parameters
 
 
 def _warn_if_db_missing_indexes(db_path: Path, *, as_json: bool) -> None:
@@ -263,145 +116,10 @@ def _warn_if_data_stale(
     )
 
 
-def _apply_preset(args, preset_name: str):
-    preset = PRESETS.get(preset_name)
-    if not preset:
-        return args
-    for key, val in preset.items():
-        if hasattr(args, key):
-            setattr(args, key, val)
-    return args
-
-
-def _expand_preset_argv(argv: list[str]) -> list[str]:
-    """
-    Expand `--preset NAME` into explicit flags inserted before user flags.
-
-    This makes presets act like "defaults": the preset values are applied,
-    but any explicit flags the user passed later in argv will override them
-    (argparse uses the last occurrence for most options).
-    """
-    if not argv:
-        return argv
-    cmd = argv[0]
-    if cmd.startswith("-"):
-        return argv
-
-    preset_name: str | None = None
-    for i, tok in enumerate(argv):
-        if tok.startswith("--preset="):
-            preset_name = tok.partition("=")[2]
-            break
-        if tok == "--preset" and i + 1 < len(argv):
-            preset_name = argv[i + 1]
-            break
-    if not preset_name:
-        return argv
-    preset = PRESETS.get(preset_name)
-    if not preset:
-        return argv
-    # Only expand presets for subcommands that advertise them.
-    if cmd not in {"match", "tsearch", "combo", "analyze"}:
-        return argv
-
-    # Build option strings for the specific subcommand by looking up its parser.
-    # We rely on `main()` calling this after building the parser/subparsers and
-    # attaching `_SUBPARSER_CHOICES`.
-    choices = globals().get("_SUBPARSER_CHOICES")
-    if not isinstance(choices, dict):
-        return argv
-    subparser = choices.get(cmd)
-    if subparser is None:
-        return argv
-
-    dest_to_actions: dict[str, list[argparse.Action]] = {}
-    for action in getattr(subparser, "_actions", []):
-        if not getattr(action, "option_strings", []):
-            continue
-        dest_to_actions.setdefault(action.dest, []).append(action)
-
-    def _best_action_for(dest: str, val: object | None) -> argparse.Action | None:
-        actions = dest_to_actions.get(dest)
-        if not actions:
-            return None
-        if val is True:
-            true_actions = [a for a in actions if isinstance(a, argparse._StoreTrueAction)]
-            if true_actions:
-                return max(true_actions, key=lambda a: max(len(s) for s in a.option_strings))
-        if val is False:
-            false_actions = [a for a in actions if isinstance(a, argparse._StoreFalseAction)]
-            if false_actions:
-                return max(false_actions, key=lambda a: max(len(s) for s in a.option_strings))
-        return max(actions, key=lambda a: max(len(s) for s in a.option_strings))
-
-    def _flag_for(dest: str, val: object | None) -> str | None:
-        action = _best_action_for(dest, val)
-        if not action:
-            return None
-        opts = list(action.option_strings)
-        if isinstance(action, argparse.BooleanOptionalAction):
-            if val is True:
-                pos = [o for o in opts if not o.startswith("--no-")]
-                if pos:
-                    return max(pos, key=len)
-            if val is False:
-                neg = [o for o in opts if o.startswith("--no-")]
-                if neg:
-                    return max(neg, key=len)
-        # Prefer the longest (typically the most descriptive).
-        return max(opts, key=len) if opts else None
-
-    expanded: list[str] = []
-
-    # Command-specific aliasing:
-    # - presets use `tlimit` for transform matches, but the `tsearch` subcommand uses `--limit`.
-    if cmd == "tsearch" and "tlimit" in preset:
-        flag = _flag_for("limit", preset.get("tlimit"))
-        if flag:
-            expanded.extend([flag, str(preset["tlimit"])])
-
-    for key, val in preset.items():
-        action = _best_action_for(key, val)
-        flag = _flag_for(key, val)
-        if not flag or not action:
-            continue
-
-        # Store-true/false options are represented by a flag with no value.
-        if isinstance(action, argparse._StoreTrueAction):
-            if bool(val):
-                expanded.append(flag)
-            continue
-        if isinstance(action, argparse._StoreFalseAction):
-            # Flag presence sets False; only include if preset wants False.
-            if val is False:
-                expanded.append(flag)
-            continue
-        if isinstance(action, argparse.BooleanOptionalAction):
-            if val is True or val is False:
-                expanded.append(flag)
-            continue
-
-        # Avoid overriding the tsearch limit twice; the tlimit->limit mapping above wins.
-        if cmd == "tsearch" and key == "limit" and "tlimit" in preset:
-            continue
-
-        if val is None:
-            continue
-        val_txt = str(val)
-        # If the value looks like an option (starts with "-"), argparse may treat it
-        # as another flag (e.g. "-5,-4,..." is not a valid negative number), so use
-        # the `--opt=value` form to disambiguate.
-        if val_txt.startswith("-"):
-            expanded.append(f"{flag}={val_txt}")
-        else:
-            expanded.extend([flag, val_txt])
-
-    # Insert right after the subcommand token so flags bind to that subparser.
-    return [cmd] + expanded + argv[1:]
-
-
 _SEARCH_CMDS = {"match", "tsearch", "combo", "analyze"}
 _PROFILE_BY_FLAG = {"--fast": "fast", "--deep": "deep", "--max": "max"}
+
+
 def _rewrite_search_argv(argv: list[str]) -> tuple[list[str], str | None]:
     """
     Map the concise profile flags to the existing preset machinery.
@@ -435,24 +153,34 @@ def _rewrite_search_argv(argv: list[str]) -> tuple[list[str], str | None]:
     return out, None
 
 
-def _apply_time_cap_overrides(args) -> None:
-    """
-    Map the top-level `--time-cap` knob onto existing per-command budget knobs.
-    """
-    cap = getattr(args, "time_cap", None)
-    if cap is None:
+_TIME_CAP_DEST = {"tsearch": "max_time", "combo": "total_max_time", "analyze": "total_max_time"}
+
+
+def _set_preset_defaults(argv: list[str], choices: dict[str, argparse.ArgumentParser]) -> None:
+    if not argv or argv[0] not in _SEARCH_CMDS:
         return
-    try:
-        cap_val = max(0.0, float(cap))
-    except (TypeError, ValueError):
-        return
-    if args.cmd == "tsearch":
-        cur = getattr(args, "max_time", None)
-        args.max_time = cap_val if cur is None else min(float(cur), cap_val)
-        return
-    if args.cmd in {"combo", "analyze"}:
-        cur = getattr(args, "total_max_time", None)
-        args.total_max_time = cap_val if cur is None else min(float(cur), cap_val)
+    cmd = argv[0]
+    preset_name = None
+    for i, token in enumerate(argv[1:], start=1):
+        if token.startswith("--preset="):
+            preset_name = token.partition("=")[2]
+        elif token == "--preset" and i + 1 < len(argv):
+            preset_name = argv[i + 1]
+    defaults = PRESETS.get(preset_name, {}).copy()
+    if cmd == "tsearch" and defaults:
+        defaults["limit"] = defaults["tlimit"]
+    if any(token == "--time-cap" or token.startswith("--time-cap=") for token in argv[1:]):
+        defaults.pop(_TIME_CAP_DEST.get(cmd), None)
+    parser = choices[cmd]
+    parser.set_defaults(**{action.dest: defaults[action.dest] for action in parser._actions if action.dest in defaults})
+
+
+def _apply_time_cap_overrides(args: argparse.Namespace) -> None:
+    dest = _TIME_CAP_DEST.get(args.cmd)
+    if dest is not None and args.time_cap is not None:
+        cap = max(0.0, args.time_cap)
+        expert_cap = getattr(args, dest)
+        setattr(args, dest, cap if expert_cap is None else min(expert_cap, cap))
 
 
 def _suppress_advanced_search_flags(parser, keep: set[str]) -> None:
@@ -590,9 +318,13 @@ def _checkpoint_context(args, *, query_terms: list[int | None], db_path: Path) -
         arg_ctx[key] = _json_compatible(val)
     return {
         "cmd": "analyze",
-        "cursor_format": 1,
+        "cursor_format": 2,
         "query_terms": list(query_terms),
         "db": _db_marker(db_path),
+        "count_limits": {
+            key: arg_ctx.pop(key)
+            for key in ("combo_max_checks", "combo_max_combinations", "triple_max_checks", "triple_max_combinations")
+        },
         "args": arg_ctx,
     }
 
@@ -608,10 +340,14 @@ def _read_checkpoint(path: Path) -> dict | None:
 
 def _write_checkpoint(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, sort_keys=True)
-    os.replace(tmp, path)
+    f = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False)
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _new_checkpoint(context: dict) -> dict:
@@ -626,7 +362,19 @@ def _new_checkpoint(context: dict) -> dict:
 
 
 def _checkpoint_compatible(state: dict, *, context: dict) -> bool:
-    return int(state.get("schema_version") or 0) == 1 and (state.get("context") == context)
+    saved = state.get("context")
+    if state.get("schema_version") != 1 or not isinstance(saved, dict):
+        return False
+    # Cursors count work cumulatively. Increasing a ceiling is safe; lowering
+    # it could retain results computed beyond the new limit.
+    caps = context["count_limits"]
+    old_caps = saved.get("count_limits")
+    return (
+        {**saved, "count_limits": caps} == context
+        and isinstance(old_caps, dict)
+        and old_caps.keys() == caps.keys()
+        and all(new is None or isinstance(old_caps[key], int) and new >= old_caps[key] for key, new in caps.items())
+    )
 
 
 def _checkpoint_get(state: dict | None, stage: str) -> dict | None:
@@ -685,31 +433,6 @@ def _coeff_from_json(value):
         return s
 
 
-def _combo_to_checkpoint(m) -> dict:
-    row = {
-        "ids": list(m.ids),
-        "names": list(m.names),
-        "coeffs": [_fmt_coeff_json(c) for c in m.coeffs],
-        "shifts": list(m.shifts),
-        "length": int(m.length),
-        "score": float(m.score),
-        "expression": m.expression,
-    }
-    if m.component_transforms is not None:
-        row["component_transforms"] = list(m.component_transforms)
-    if m.latex_expression is not None:
-        row["latex_expression"] = m.latex_expression
-    if m.component_terms is not None:
-        row["component_terms"] = [list(ts) for ts in m.component_terms]
-    if m.combined_terms is not None:
-        row["combined_terms"] = list(m.combined_terms)
-    if m.candidate_provenance is not None:
-        row["candidate_provenance"] = [list(rs) for rs in m.candidate_provenance]
-    if m.evidence is not None:
-        row["evidence"] = m.evidence
-    return row
-
-
 def _combo_from_checkpoint(row: dict) -> CombinationMatch | None:
     if not isinstance(row, dict):
         return None
@@ -740,6 +463,7 @@ def _combo_from_checkpoint(row: dict) -> CombinationMatch | None:
                 else None
             ),
             evidence=row.get("evidence"),
+            operator=row.get("operator"),
         )
     except (TypeError, ValueError):
         return None
@@ -752,42 +476,6 @@ def _combos_from_checkpoint(rows: list[dict]) -> list[CombinationMatch]:
         if m is not None:
             out.append(m)
     return out
-
-
-from .combination_search import (
-    merge_combination_families,
-    search_two_sequence_combinations,
-    search_two_sequence_combinations_expanded,
-    search_three_sequence_combinations,
-    search_three_sequence_combinations_expanded,
-    search_mod_class_combinations,
-    search_pointwise_two_sequence_combinations,
-    search_pointwise_two_sequence_combinations_expanded,
-    search_convolution_two_sequence_combinations,
-    resolve_component_transforms,
-)
-from .config import load_config
-from .analysis import (
-    AnalysisEvent,
-    AnalysisOptions,
-    attach_candidate_provenance as _attach_combo_candidate_provenance,
-    run_analysis,
-)
-from .build_index import build_index
-from .matcher import match_exact_db
-from .models import CombinationMatch, Match, MatchEvidence, SequenceRecord
-from .serialization import SCHEMA_VERSION, combination_to_dict, format_coefficient as _fmt_coeff_json
-from .ranking import rank_candidates_for_query
-from .candidates import get_candidate_bucket
-from .query import QueryParseError, parse_oeis_ids as _parse_oeis_ids, parse_query
-from .transform_search import search_transform_matches
-from .transforms import default_transforms
-from .sync import DEFAULT_NAMES_URL, DEFAULT_OEISDATA_REPO, DEFAULT_STRIPPED_URL, sync_data
-from .storage import ensure_db_indexes, get_sequence_by_id, iter_sequences
-from .freshness import build_status_report, update_build_metadata, update_sync_metadata
-from .explanation_ranking import parse_family_quotas
-from .bfiles import build_bfile_index, fetch_bfiles, search_bfile_index, search_bfile_windows
-from . import __version__
 
 
 def _run_combo_command(args) -> int:
@@ -1070,9 +758,11 @@ def _run_combo_command(args) -> int:
             t_conv = time.perf_counter()
             if stream_text:
                 print("\nConvolution combinations:", flush=True)
-            conv_matches = search_convolution_two_sequence_combinations(
+            conv_matches = search_convolutions(
                 query,
                 records,
+                db_path=db_path,
+                exclude_ids=excluded_ids,
                 ops=conv_ops,
                 max_length=32,
                 limit=args.limit,
@@ -1304,71 +994,25 @@ def _term_costs(text: str) -> dict[int, float]:
         raise argparse.ArgumentTypeError("expected comma-separated index:cost pairs") from exc
 
 
-def _compute_analysis(args, query, on_event):
+def _cli_transforms(args):
+    return default_transforms(**transform_parameters(
+        scale_values=args.scale_values,
+        beta_values=args.beta_values,
+        shift_values=args.shift_values,
+        decimate=args.decimate,
+        extra_transforms=args.extra_transforms,
+        no_diff=args.no_diff,
+        no_partial_sum=args.no_partial_sum,
+        no_abs=args.no_abs,
+        no_gcd_norm=args.no_gcd_norm,
+    ))
+
+
+def _compute_analysis(args, query, on_event, *, deadline_s, time_fn):
     db_path = Path(args.db)
     explicit_excluded_ids = set(_parse_oeis_ids(args.exclude_ids))
     snippet_len = _choose_snippet_len(query.terms, args.show_terms)
-    extras = _parse_extra_transforms(args.extra_transforms)
-    transforms = default_transforms(
-        scale_values=_parse_int_list(args.scale_values),
-        beta_values=_parse_int_list(args.beta_values),
-        shift_values=_parse_int_list(args.shift_values),
-        allow_alt_sign=extras["alt_sign"],
-        allow_diff=not args.no_diff,
-        diff_orders=(1, 2) if (not args.no_diff and extras["diff2"]) else (1,),
-        allow_partial_sum=not args.no_partial_sum,
-        allow_cumprod=extras["cumprod"],
-        allow_abs=not args.no_abs,
-        allow_gcd_norm=not args.no_gcd_norm,
-        decimate_params=_parse_decimate(args.decimate),
-        allow_reverse=extras["reverse"],
-        allow_even_odd=extras["evenodd"],
-        moving_sum_windows=tuple(sorted(set((2,) if extras["movsum2"] else ()) | set(extras["movsum_windows"]))),
-        allow_popcount=extras["popcount"],
-        allow_digit_sum=extras["digitsum"],
-        digit_sum_bases=extras["digit_bases"],
-        modulus_values=extras["mod_values"],
-        allow_xor_index=extras["xor_index"],
-        allow_rle=extras["rle"],
-        allow_rle_decode=extras["rle_dec"],
-        allow_concat=extras["concat"],
-        allow_binomial=extras["binomial"],
-        allow_inverse_binomial=extras["inv_binomial"],
-        allow_euler=extras["euler"],
-        allow_euler_ogf=extras["euler_ogf"],
-        allow_inverse_euler_ogf=extras["inv_euler_ogf"],
-        allow_stirling1=extras["stirling1"],
-        allow_stirling2=extras["stirling2"],
-        allow_inverse_stirling1=extras["inv_stirling1"],
-        allow_inverse_stirling2=extras["inv_stirling2"],
-        allow_ogf_inverse=extras["ogf_inverse"],
-        allow_series_reversion=extras["series_reversion"],
-        allow_mobius=extras["mobius"],
-        allow_log=bool(extras["log_bases"]),
-        log_bases=extras["log_bases"],
-        allow_exp=bool(extras["exp_bases"]),
-        exp_bases=extras["exp_bases"],
-        allow_omega=extras["omega"],
-        allow_bigomega=extras["bigomega"],
-        allow_tau=extras["tau"],
-        allow_sigma=extras["sigma"],
-        allow_phi=extras["phi"],
-        allow_v2=extras["v2"],
-        vp_values=extras["vp_values"],
-        allow_lpf=extras["lpf"],
-        allow_gpf=extras["gpf"],
-        allow_rad=extras["rad"],
-        allow_squarefree=extras["squarefree"],
-        allow_liouville=extras["liouville"],
-        allow_ratio_int=extras["ratio_int"],
-        allow_index_square=extras["index_square"],
-        allow_prime_index=extras["prime_index"],
-        allow_index_pow2=extras["index_pow2"],
-        allow_index_factorial=extras["index_factorial"],
-        allow_index_triangular=extras["index_triangular"],
-        allow_index_fibonacci=extras["index_fibonacci"],
-        index_power_values=extras["index_power_values"],
-    )
+    transforms = _cli_transforms(args)
 
     def transform_runner(max_time, callback, cursor, time_fn):
         return search_transform_matches(
@@ -1402,6 +1046,7 @@ def _compute_analysis(args, query, on_event):
             loaded = _read_checkpoint(checkpoint_path)
             if loaded and _checkpoint_compatible(loaded, context=context):
                 checkpoint_state = loaded
+                checkpoint_state["context"] = context
                 checkpoint_loaded = True
             else:
                 print(f"Warning: checkpoint at {checkpoint_path} is incompatible; starting fresh.", file=sys.stderr)
@@ -1443,12 +1088,12 @@ def _compute_analysis(args, query, on_event):
                 if stage in {"exact", "transform"}:
                     row[key] = _matches_to_checkpoint(row[key])
                 elif stage in combo_stages:
-                    row[key] = [_combo_to_checkpoint(match) for match in row[key]]
+                    row[key] = [combination_to_dict(match) for match in row[key]]
         _checkpoint_put(checkpoint_state, stored_stage, row)
-        if stored_stage not in saved_stages:
-            saved_stages.append(stored_stage)
         try:
             _write_checkpoint(checkpoint_path, checkpoint_state or {})
+            if stored_stage not in saved_stages:
+                saved_stages.append(stored_stage)
         except Exception as exc:
             print(f"Warning: failed to write checkpoint {checkpoint_path}: {exc}", file=sys.stderr)
 
@@ -1531,6 +1176,8 @@ def _compute_analysis(args, query, on_event):
         on_event=on_event,
         cache_get=cache_get if checkpoint_path is not None else None,
         cache_put=cache_put if checkpoint_path is not None else None,
+        deadline_s=deadline_s,
+        time_fn=time_fn,
     )
     if checkpoint_path is not None:
         result.diagnostics["checkpoint"] = {
@@ -1882,7 +1529,7 @@ def _main(argv=None):
     p_status.add_argument("--keywords-url", default="", help="Optional refresh source URL/path for keywords export")
     p_status.add_argument("--clone-oeisdata", action="store_true", help="Also refresh oeisdata clone during --refresh-if-stale")
     p_status.add_argument("--oeisdata-url", default=DEFAULT_OEISDATA_REPO, help="Repo URL for oeisdata clone during refresh")
-    p_status.add_argument("--oeisdata", default="data/raw/oeisdata", help="Destination path for oeisdata clone during refresh")
+    p_status.add_argument("--oeisdata", default="data/raw/oeisdata", help="Local mirror to read; update it with --clone-oeisdata")
     p_status.add_argument("--max-terms", type=int, default=default_max_terms, help="Max terms to store when rebuilding after refresh")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
 
@@ -1985,7 +1632,7 @@ def _main(argv=None):
     p_tsearch.add_argument(
         "--extra-transforms",
         default="",
-        help="Comma list of optional transforms. Examples: diff2,cumprod,altsign,reverse,evenodd,movsum3,binomial,invbinomial,euler,eulerogf,inveulerogf,stirling1,stirling2,invstirling1,invstirling2,ogfinv,seriesrev,mobius,rle,rledec,concat,digitsum10,popcount,mod2,xorindex,log2,log10,loge,exp2,omega,bigomega,tau,sigma,phi,v2,vp3,lpf,gpf,rad,squarefree,liouville,ratioint,indexsquare,primeindex,indexpow2,indexfactorial,indextri,indexfib,indexpowk3. Also supports patterns: movsumK, digitsumB, modM, expB, vpP, indexpowkK.",
+        help="Comma list of optional transforms. Examples: diff2,cumprod,altsign,reverse,evenodd,movsum3,binomial,invbinomial,euler,eulerogf,inveulerogf,stirling1,stirling2,invstirling1,invstirling2,ogfinv,seriesrev,hankel,sfraction,jfraction,mobius,rle,rledec,concat,digitsum10,popcount,mod2,xorindex,log2,log10,loge,exp2,omega,bigomega,tau,sigma,phi,v2,vp3,lpf,gpf,rad,squarefree,liouville,ratioint,indexsquare,primeindex,indexpow2,indexfactorial,indextri,indexfib,indexpowk3. Also supports patterns: movsumK, digitsumB, modM, expB, vpP, indexpowkK.",
     )
     p_tsearch.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
     p_tsearch.add_argument("--show-terms", type=int, metavar="N", help="Include first N terms of each hit")
@@ -2026,7 +1673,7 @@ def _main(argv=None):
         "--discovery",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable optional symbolic/numeric candidate discovery (SymPy-backed).",
+        help="Enable optional recurrence and polynomial candidate discovery.",
     )
     p_combo.add_argument("--discovery-limit", type=int, default=16, help="Max discovered candidate ids to inject.")
     p_combo.add_argument(
@@ -2038,7 +1685,7 @@ def _main(argv=None):
     p_combo.add_argument(
         "--discovery-tools",
         default="sympy",
-        help="Comma-separated discovery backends (currently: sympy).",
+        help="Discovery backend: native (sympy is a legacy alias).",
     )
     p_combo.add_argument(
         "--wide-prefilter",
@@ -2150,7 +1797,7 @@ def _main(argv=None):
     p_analyze.add_argument(
         "--extra-transforms",
         default="",
-        help="Comma list of optional transforms. Examples: diff2,cumprod,altsign,reverse,evenodd,movsum3,binomial,invbinomial,euler,eulerogf,inveulerogf,stirling1,stirling2,invstirling1,invstirling2,ogfinv,seriesrev,mobius,rle,rledec,concat,digitsum10,popcount,mod2,xorindex,log2,log10,loge,exp2,omega,bigomega,tau,sigma,phi,v2,vp3,lpf,gpf,rad,squarefree,liouville,ratioint,indexsquare,primeindex,indexpow2,indexfactorial,indextri,indexfib,indexpowk3. Also supports patterns: movsumK, digitsumB, modM, expB, vpP, indexpowkK.",
+        help="Comma list of optional transforms. Examples: diff2,cumprod,altsign,reverse,evenodd,movsum3,binomial,invbinomial,euler,eulerogf,inveulerogf,stirling1,stirling2,invstirling1,invstirling2,ogfinv,seriesrev,hankel,sfraction,jfraction,mobius,rle,rledec,concat,digitsum10,popcount,mod2,xorindex,log2,log10,loge,exp2,omega,bigomega,tau,sigma,phi,v2,vp3,lpf,gpf,rad,squarefree,liouville,ratioint,indexsquare,primeindex,indexpow2,indexfactorial,indextri,indexfib,indexpowk3. Also supports patterns: movsumK, digitsumB, modM, expB, vpP, indexpowkK.",
     )
     p_analyze.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
     p_analyze.add_argument("--show-terms", type=int, metavar="N", help="Include first N terms of each hit")
@@ -2186,7 +1833,7 @@ def _main(argv=None):
     p_analyze.add_argument(
         "--combo-discovery-tools",
         default="sympy",
-        help="Comma-separated discovery backends (currently: sympy).",
+        help="Discovery backend: native (sympy is a legacy alias).",
     )
     p_analyze.add_argument(
         "--combo-wide-prefilter",
@@ -2338,15 +1985,12 @@ def _main(argv=None):
         _suppress_advanced_search_flags(p_combo, lean_keep)
         _suppress_advanced_search_flags(p_analyze, lean_keep)
 
-    # Expose subparser choices so `_expand_preset_argv` can map preset keys to real flags.
-    global _SUBPARSER_CHOICES
-    _SUBPARSER_CHOICES = dict(sub.choices)
     rewritten_argv, rewrite_err = _rewrite_search_argv(list(argv))
     if rewrite_err:
         print(rewrite_err, file=sys.stderr)
         return 2
-    argv = _expand_preset_argv(rewritten_argv)
-    args = parser.parse_args(argv)
+    _set_preset_defaults(rewritten_argv, sub.choices)
+    args = parser.parse_args(rewritten_argv)
     if args.cmd == "match" and isinstance(args.sequence, list):
         args.sequence = " ".join(args.sequence)
     _apply_time_cap_overrides(args)
@@ -2402,7 +2046,7 @@ def _main(argv=None):
             print(f"opportunities: {exc}", file=sys.stderr)
             return 2
         if args.as_json:
-            print(json.dumps(result, indent=2))
+            print(json.dumps({"schema_version": SCHEMA_VERSION, **result}, indent=2))
             return 0
         for lead in result["results"]:
             print(f"{lead['id']} [{lead['kind']}] {lead['name'] or ''}")
@@ -2456,7 +2100,7 @@ def _main(argv=None):
             print(f"{args.cmd}: {exc}", file=sys.stderr)
             return 2
         if args.as_json:
-            print(json.dumps(result, indent=2))
+            print(json.dumps({"schema_version": SCHEMA_VERSION, **result}, indent=2))
         elif args.cmd == "search-index":
             print(f"Ranked {result['profiles']} sequences; enriched metadata: {result['enriched_metadata']}")
         else:
@@ -2591,7 +2235,7 @@ def _main(argv=None):
                     keywords_path,
                     db_path,
                     max_terms=int(args.max_terms),
-                    oeisdata_root=oeisdata_path if args.clone_oeisdata else None,
+                    oeisdata_root=oeisdata_path,
                 )
                 update_build_metadata(
                     Path(args.metadata),
@@ -2627,7 +2271,7 @@ def _main(argv=None):
             report["refresh"] = refresh_result
 
         if args.as_json:
-            print(json.dumps(report, indent=2, default=str))
+            print(json.dumps({"schema_version": SCHEMA_VERSION, **report}, indent=2, default=str))
             return exit_code
 
         freshness = report.get("freshness") or {}
@@ -2735,7 +2379,7 @@ def _main(argv=None):
             print(f"bsearch failed: {exc}")
             return 2
         if args.as_json:
-            print(json.dumps(result, indent=2))
+            print(json.dumps({"schema_version": SCHEMA_VERSION, **result}, indent=2))
             return 0
         source = "cache" if result.get("cached") else f"raw scan {result.get('scan_seconds', 0):.1f}s"
         print(f"value={result['value']} sequences={result['total']} source={source} db={args.db}")
@@ -2877,6 +2521,7 @@ def _main(argv=None):
                     for s in seqs
                 ]
                 payload = {
+                    "schema_version": SCHEMA_VERSION,
                     "query": [],
                     "query_text": args.sequence,
                     "matches": out,
@@ -2918,8 +2563,8 @@ def _main(argv=None):
             print(f"Invalid query: {e}")
             return 2
         db_path = Path(args.db)
-        matches = _filter_excluded(
-            match_exact_db(query, db_path, limit=_overfetch_limit(args.limit), snippet_len=args.show_terms)
+        matches = [] if _timed_out() else _filter_excluded(
+            match_exact_db(query, db_path, limit=_overfetch_limit(args.limit), snippet_len=args.show_terms, deadline_s=deadline_s)
         )
         fallback_used = False
         if not matches and not args.subsequence and not args.no_subsequence_fallback and not _timed_out():
@@ -2933,7 +2578,7 @@ def _main(argv=None):
                 print(f"Invalid query (fallback): {e}")
                 return 2
             matches = _filter_excluded(
-                match_exact_db(fq, db_path, limit=_overfetch_limit(args.limit), snippet_len=args.show_terms)
+                match_exact_db(fq, db_path, limit=_overfetch_limit(args.limit), snippet_len=args.show_terms, deadline_s=deadline_s)
             )
             fallback_used = True
         sim_matches = (
@@ -2947,25 +2592,12 @@ def _main(argv=None):
                 growth_band=args.growth_band,
                 deadline_s=deadline_s,
             )
-            if args.similar
+            if args.similar and not _timed_out()
             else []
         )
         sim_matches = [candidate for candidate in sim_matches if candidate.record.id not in excluded_ids][: args.similar]
         if args.as_json:
-            out = [
-                {
-                    "id": m.id,
-                    "name": m.name,
-                    "match_type": m.match_type,
-                    "offset": m.offset,
-                    "length": m.length,
-                    "evidence": m.evidence,
-                    **({"formula": m.formula} if args.show_formula and m.formula else {}),
-                    **({"terms": m.snippet} if m.snippet is not None else {}),
-                    **({"score": m.score} if m.score is not None else {}),
-                }
-                for m in matches
-            ]
+            out = [match_to_dict(m, show_formula=args.show_formula) for m in matches]
             sim = [candidate.to_dict() for candidate in sim_matches]
             diag = {
                 "variance_band": args.variance_band,
@@ -2976,7 +2608,8 @@ def _main(argv=None):
                 diag["subsequence_fallback"] = True
             if _timed_out():
                 diag["timed_out"] = True
-            payload = {"query": query.terms, "matches": out, "similarity": sim, "diagnostics": diag}
+            payload = {"schema_version": SCHEMA_VERSION, "query": query.terms, "matches": out,
+                       "similarity": sim, "diagnostics": diag}
             print(json.dumps(payload, indent=2))
         else:
             if not matches:
@@ -3011,71 +2644,7 @@ def _main(argv=None):
             print(f"Invalid query: {e}")
             return 2
 
-        scale_vals = _parse_int_list(args.scale_values)
-        shift_vals = _parse_int_list(args.shift_values)
-        beta_vals = _parse_int_list(args.beta_values)
-        decimate_params = _parse_decimate(args.decimate)
-        extras = _parse_extra_transforms(args.extra_transforms)
-        transforms = default_transforms(
-            scale_values=scale_vals,
-            beta_values=beta_vals,
-            shift_values=shift_vals,
-            allow_alt_sign=extras["alt_sign"],
-            allow_diff=not args.no_diff,
-            diff_orders=(1, 2) if (not args.no_diff and extras["diff2"]) else (1,),
-            allow_partial_sum=not args.no_partial_sum,
-            allow_cumprod=extras["cumprod"],
-            allow_abs=not args.no_abs,
-            allow_gcd_norm=not args.no_gcd_norm,
-            decimate_params=decimate_params,
-            allow_reverse=extras["reverse"],
-            allow_even_odd=extras["evenodd"],
-            moving_sum_windows=tuple(sorted(set((2,) if extras["movsum2"] else ()) | set(extras["movsum_windows"]))),
-            allow_popcount=extras["popcount"],
-            allow_digit_sum=extras["digitsum"],
-            digit_sum_bases=extras["digit_bases"],
-            modulus_values=extras["mod_values"],
-            allow_xor_index=extras["xor_index"],
-            allow_rle=extras["rle"],
-            allow_rle_decode=extras["rle_dec"],
-            allow_concat=extras["concat"],
-            allow_binomial=extras["binomial"],
-            allow_euler=extras["euler"],
-            allow_mobius=extras["mobius"],
-            allow_log=bool(extras["log_bases"]),
-            log_bases=extras["log_bases"],
-            allow_exp=bool(extras["exp_bases"]),
-            exp_bases=extras["exp_bases"],
-            allow_omega=extras["omega"],
-            allow_bigomega=extras["bigomega"],
-            allow_tau=extras["tau"],
-            allow_sigma=extras["sigma"],
-            allow_phi=extras["phi"],
-            allow_v2=extras["v2"],
-            vp_values=extras["vp_values"],
-            allow_lpf=extras["lpf"],
-            allow_gpf=extras["gpf"],
-            allow_rad=extras["rad"],
-            allow_squarefree=extras["squarefree"],
-            allow_liouville=extras["liouville"],
-            allow_ratio_int=extras["ratio_int"],
-            allow_index_square=extras["index_square"],
-            allow_prime_index=extras["prime_index"],
-            allow_index_pow2=extras["index_pow2"],
-            allow_index_factorial=extras["index_factorial"],
-            allow_index_triangular=extras["index_triangular"],
-            allow_index_fibonacci=extras["index_fibonacci"],
-            index_power_values=extras["index_power_values"],
-            allow_inverse_binomial=extras["inv_binomial"],
-            allow_euler_ogf=extras["euler_ogf"],
-            allow_inverse_euler_ogf=extras["inv_euler_ogf"],
-            allow_stirling1=extras["stirling1"],
-            allow_stirling2=extras["stirling2"],
-            allow_inverse_stirling1=extras["inv_stirling1"],
-            allow_inverse_stirling2=extras["inv_stirling2"],
-            allow_ogf_inverse=extras["ogf_inverse"],
-            allow_series_reversion=extras["series_reversion"],
-        )
+        transforms = _cli_transforms(args)
 
         printed_transform: dict[tuple[str, str], tuple[str, float | None]] = {}
         printed_transform_count = 0
@@ -3132,28 +2701,11 @@ def _main(argv=None):
             matches = []
 
         if args.as_json:
-            out = [
-                {
-                    "id": m.id,
-                    "name": m.name,
-                    "match_type": m.match_type,
-                    "offset": m.offset,
-                    "length": m.length,
-                    "transform": m.transform_desc,
-                    "evidence": m.evidence,
-                    **({"formula": m.formula} if args.show_formula and m.formula else {}),
-                    **({"explanation": m.explanation} if m.explanation else {}),
-                    **({"latex": m.latex} if m.latex else {}),
-                    **({"symbolic": m.symbolic} if m.symbolic else {}),
-                    **({"symbolic_latex": m.symbolic_latex} if m.symbolic_latex else {}),
-                    **({"terms": m.snippet} if m.snippet is not None else {}),
-                    **({"transformed_terms": m.transformed_terms} if m.transformed_terms is not None else {}),
-                }
-                for m in matches
-            ]
+            out = [match_to_dict(m, show_formula=args.show_formula) for m in matches]
             print(
                 json.dumps(
-                    {"query": query.terms, "matches": out, "diagnostics": {"excluded_ids": sorted(excluded_ids)}},
+                    {"schema_version": SCHEMA_VERSION, "query": query.terms, "matches": out,
+                     "diagnostics": {"excluded_ids": sorted(excluded_ids)}},
                     indent=2,
                 )
             )
@@ -3266,19 +2818,6 @@ def _main(argv=None):
             print(f"analyze: {exc}", file=sys.stderr)
             return 2
     return 1
-
-
-def _parse_int_list(text: str) -> list[int]:
-    parts = [p.strip() for p in text.split(",")]
-    out = []
-    for p in parts:
-        if p == "":
-            continue
-        try:
-            out.append(int(p))
-        except ValueError:
-            continue
-    return out
 
 
 @dataclass
@@ -3597,29 +3136,6 @@ def _match_field_query(rec: SequenceRecord, q: _FieldQuery) -> bool:
     return True
 
 
-def _parse_decimate(text: str) -> list[tuple[int, int]]:
-    if not text:
-        return []
-    out: list[tuple[int, int]] = []
-    parts = [p.strip() for p in text.split(",") if p.strip()]
-    for p in parts:
-        if ":" in p:
-            c_str, d_str = p.split(":", 1)
-            try:
-                c = int(c_str)
-                d = int(d_str)
-                out.append((c, d))
-            except ValueError:
-                continue
-        else:
-            try:
-                c = int(p)
-                out.append((c, 0))
-            except ValueError:
-                continue
-    return out
-
-
 def _parse_transform_names(text: str) -> list[str]:
     return [p.strip() for p in text.split(",") if p.strip()]
 
@@ -3632,113 +3148,6 @@ def _parse_pointwise_ops(text: str) -> list[str]:
 def _parse_conv_ops(text: str) -> list[str]:
     allowed = {"cauchy", "dirichlet"}
     return [p for p in (t.strip().lower() for t in text.split(",")) if p in allowed]
-
-
-def _parse_extra_transforms(text: str) -> dict:
-    names = {s.strip().lower() for s in text.split(",") if s.strip()}
-    movsum_windows: list[int] = []
-    mod_values: list[int] = []
-    digit_bases: list[int] = []
-    vp_values: list[int] = []
-    index_power_values: list[int] = []
-    for n in names:
-        if n.startswith("movsum") and n[6:].isdigit():
-            movsum_windows.append(int(n[6:]))
-        if n.startswith("mod") and n[3:].lstrip("+-").isdigit():
-            try:
-                mod_values.append(int(n[3:]))
-            except ValueError:
-                pass
-        if n.startswith("digitsum") and n[8:].isdigit():
-            try:
-                digit_bases.append(int(n[8:]))
-            except ValueError:
-                pass
-        if n in ("log2", "log10", "loge"):
-            pass
-        if n.startswith("exp") and n[3:].lstrip("+-").isdigit():
-            pass
-        if n.startswith("vp") and n[2:].isdigit():
-            try:
-                p = int(n[2:])
-                if p > 1:
-                    vp_values.append(p)
-            except ValueError:
-                pass
-        if n.startswith("indexpowk") and n[9:].isdigit():
-            try:
-                k = int(n[9:])
-                if k >= 2:
-                    index_power_values.append(k)
-            except ValueError:
-                pass
-    return {
-        "diff2": "diff2" in names,
-        "cumprod": "cumprod" in names,
-        "popcount": "popcount" in names,
-        "digitsum": "digitsum" in names or any(n.startswith("digitsum") for n in names),
-        "alt_sign": "altsign" in names or "alt_sign" in names,
-        "reverse": "reverse" in names,
-        "evenodd": "evenodd" in names,
-        "movsum2": "movsum2" in names,
-        "binomial": "binomial" in names,
-        "inv_binomial": "invbinomial" in names or "inv_binomial" in names,
-        "euler": "euler" in names,
-        "euler_ogf": "eulerogf" in names or "euler_ogf" in names,
-        "inv_euler_ogf": "inveulerogf" in names or "inv_euler_ogf" in names,
-        "stirling1": "stirling1" in names,
-        "stirling2": "stirling2" in names,
-        "inv_stirling1": "invstirling1" in names or "inv_stirling1" in names,
-        "inv_stirling2": "invstirling2" in names or "inv_stirling2" in names,
-        "ogf_inverse": "ogfinv" in names or "ogf_inverse" in names or "ogf_inv" in names,
-        "series_reversion": "seriesrev" in names or "seriesreversion" in names or "series_reversion" in names,
-        "mobius": "mobius" in names,
-        "rle_dec": "rledec" in names or "rle_dec" in names,
-        "movsum_windows": tuple(sorted(set(movsum_windows))),
-        "mod_values": tuple(sorted(set(mod_values))),
-        "digit_bases": tuple(sorted(set(digit_bases))),
-        "vp_values": tuple(sorted(set(vp_values))),
-        "xor_index": "xorindex" in names,
-        "rle": "rle" in names,
-        "concat": "concat" in names,
-        "log_bases": tuple(
-            sorted(
-                {
-                    2.0 if n == "log2" else 10.0 if n == "log10" else math.e
-                    for n in names
-                    if n in ("log2", "log10", "loge")
-                }
-            )
-        ),
-        "exp_bases": tuple(
-            sorted(
-                {
-                    float(n[3:])
-                    for n in names
-                    if n.startswith("exp") and n[3:].lstrip("+-").isdigit()
-                }
-            )
-        ),
-        "omega": "omega" in names,
-        "bigomega": "bigomega" in names,
-        "tau": "tau" in names,
-        "sigma": "sigma" in names,
-        "phi": "phi" in names,
-        "v2": "v2" in names,
-        "lpf": "lpf" in names,
-        "gpf": "gpf" in names,
-        "rad": "rad" in names,
-        "squarefree": "squarefree" in names,
-        "liouville": "liouville" in names,
-        "ratio_int": "ratioint" in names or "ratio_int" in names,
-        "index_square": "indexsquare" in names,
-        "prime_index": "primeindex" in names,
-        "index_pow2": "indexpow2" in names,
-        "index_factorial": "indexfactorial" in names,
-        "index_triangular": "indextriangular" in names or "indextri" in names,
-        "index_fibonacci": "indexfibonacci" in names or "indexfib" in names,
-        "index_power_values": tuple(sorted(set(index_power_values))),
-    }
 
 
 def main(argv=None):

@@ -112,9 +112,12 @@ def test_analyze_continues_incomplete_pair_stage_when_time_cap_changes(tmp_path,
     checkpoint = tmp_path / "resume.json"
     analyze = cli.run_analysis
 
-    def run_analysis(*args, **kwargs):
+    def run_analysis(*args, deadline_s, time_fn, **kwargs):
         ticks = count()
-        return analyze(*args, **kwargs, time_fn=lambda: next(ticks) / 1_000)
+        return analyze(
+            *args, **kwargs, time_fn=lambda: next(ticks) / 1_000,
+            deadline_s=None if deadline_s is None else deadline_s - time_fn(),
+        )
 
     monkeypatch.setattr(cli, "run_analysis", run_analysis)
     args = [
@@ -137,3 +140,39 @@ def test_analyze_continues_incomplete_pair_stage_when_time_cap_changes(tmp_path,
     assert resumed["diagnostics"]["checkpoint"]["resumed"]
     assert resumed["combinations"] == uninterrupted["combinations"]
     assert any(match["ids"] == ["A000040", "A000045"] for match in resumed["combinations"])
+
+
+def test_analyze_resumes_after_increasing_combination_check_limit(tmp_path):
+    args = [
+        "analyze", "2,4,6,9,14,18", "--db", str(_mini_db(tmp_path)), "--json", "--fast",
+        "--combos", "5", "--combo-max-shift", "1", "--combo-coeffs=1,2",
+        "--tlimit", "0", "--no-subsequence-fallback",
+    ]
+    repo_root = Path(__file__).resolve().parent.parent
+    checkpoint = tmp_path / "resume.json"
+    save = ["--checkpoint", str(checkpoint)]
+    _run(repo_root, args + save + ["--combo-max-checks", "1"])
+    first = json.loads(checkpoint.read_text())["stages"]["combo"]
+    assert first["complete"] is False and first["checks"] == 1
+
+    higher_limit = ["--combo-max-checks", "10000"]
+    resumed = _run(repo_root, args + higher_limit + save + ["--resume"])
+    assert resumed["diagnostics"]["checkpoint"]["resumed"]
+    assert json.loads(checkpoint.read_text())["stages"]["combo"]["complete"]
+    assert resumed["combinations"] == _run(repo_root, args + higher_limit)["combinations"]
+
+    lower = _run(repo_root, args + save + ["--combo-max-checks", "1", "--resume"])
+    assert not lower["diagnostics"]["checkpoint"]["resumed"]
+
+
+def test_checkpoint_serialization_failure_leaves_previous_save(tmp_path):
+    import pytest
+
+    from oeis_matcher.cli import _write_checkpoint
+
+    checkpoint = tmp_path / "analysis.json"
+    _write_checkpoint(checkpoint, {"complete": True})
+    with pytest.raises(TypeError):
+        _write_checkpoint(checkpoint, {"incomplete": object()})
+    assert json.loads(checkpoint.read_text()) == {"complete": True}
+    assert list(tmp_path.iterdir()) == [checkpoint]

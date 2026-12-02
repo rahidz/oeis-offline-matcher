@@ -86,7 +86,7 @@ def test_cli_bwindow_keeps_every_matching_alignment(tmp_path: Path, capsys):
     (root / "b000001_1.txt").write_text("1 1234567\n2 0\n3 1234567\n", encoding="utf-8")
     manifest = tmp_path / "bfiles.db"
     build_bfile_index(files, manifest)
-    assert search_bfile_index(manifest, "1234567", oeis_db=None)["matches"][1]["n"] == -5
+    assert search_bfile_index(manifest, "1234567", oeis_db=None)["matches"][1]["n"] == -1
 
     rc = main(["bwindow", "1234567,0,1234567", "--db", str(manifest),
                "--oeis-db", str(tmp_path / "missing.db"), "--json"])

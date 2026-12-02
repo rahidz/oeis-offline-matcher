@@ -1,0 +1,71 @@
+start _stage_metadata
+_stage_metadata 166.851
+start _write_records
+_write_records 16.613
+start ensure_db_indexes
+ensure_db_indexes 4.951
+start build_search_profiles
+start _affine_counts
+_affine_counts 2.687
+start _build_text_index
+_build_text_index 52.11
+build_search_profiles 239.264
+{'inserted': 401133, 'db': '/tmp/oeis-storage-audit.WeIZwS/catalog.db'}
+A000045 0.001 1 {'profiles_indexed': True, 'enriched_metadata': True, 'scoring_version': '4', 'scope': 'Stored catalog terms and available local metadata; scores are heuristics, not probabilities.', 'hint': None}
+comment:polyomino 0.012 585 {'profiles_indexed': True, 'enriched_metadata': True, 'scoring_version': '4', 'scope': 'Stored catalog terms and available local metadata; scores are heuristics, not probabilities.', 'hint': None}
+prefix:0,1,1,2,3 0.005 408 {'profiles_indexed': True, 'enriched_metadata': True, 'scoring_version': '4', 'scope': 'Stored catalog terms and available local metadata; scores are heuristics, not probabilities.', 'hint': None}
+* 0.07 401133 {'profiles_indexed': True, 'enriched_metadata': True, 'scoring_version': '4', 'scope': 'Stored catalog terms and available local metadata; scores are heuristics, not probabilities.', 'hint': None}
+	Command being timed: "python -u -"
+	User time (seconds): 290.77
+	System time (seconds): 18.38
+	Percent of CPU this job got: 66%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 7:43.44
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 153400
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 40465
+	Voluntary context switches: 417666
+	Involuntary context switches: 4469
+	Swaps: 0
+	File system inputs: 4015312
+	File system outputs: 6074600
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+db bytes 1955094528
+fts bytes 987459584
+profile bytes 361381888
+journal mode: delete
+sqlite_stat1 entries: 25
+comment:polyomino plan: ['SEARCH s USING COVERING INDEX sqlite_autoindex_sequences_1 (id=?)', 'LIST SUBQUERY 1', 'SCAN search_text VIRTUAL TABLE INDEX 0:M7', 'SEARCH i USING INTEGER PRIMARY KEY (rowid=?)', 'SEARCH m USING COVERING INDEX sqlite_autoindex_search_metadata_1 (id=?) LEFT-JOIN']
+prefix:0,1,1,2,3 plan: ['SEARCH s USING INDEX idx_prefix5 (prefix5=?)', 'SEARCH m USING COVERING INDEX sqlite_autoindex_search_metadata_1 (id=?) LEFT-JOIN']
+A000045 median ms: 0.42 matches: 1
+comment:polyomino median ms: 9.89 matches: 585
+prefix:0,1,1,2,3 median ms: 3.89 matches: 408
+* median ms: 1.85 matches: 401133
+
+Final source comparison; command:
+PYTHONPATH=src python runs/neon-audit/catalog.py --built /tmp/oeis-storage-audit.WeIZwS/catalog.db
+baseline commit 95113573727c021ed637140aff0b76660dfeec0f
+mirror commit e62b819dcc59845376a2aa4a858040aab4da5066
+rebuilt bytes: 1955094528
+journal mode: delete
+sqlite_stat1 rows: 25
+fts bytes: 987459584
+profiles bytes: 361381888
+'comment:polyomino' plan: ['SEARCH s USING COVERING INDEX sqlite_autoindex_sequences_1 (id=?)', 'LIST SUBQUERY 1', 'SCAN search_text VIRTUAL TABLE INDEX 0:M7', 'SEARCH i USING INTEGER PRIMARY KEY (rowid=?)', 'SEARCH m USING COVERING INDEX sqlite_autoindex_search_metadata_1 (id=?) LEFT-JOIN']
+'prefix:0,1,1,2,3' plan: ['SEARCH s USING INDEX idx_prefix5 (prefix5=?)', 'SEARCH m USING COVERING INDEX sqlite_autoindex_search_metadata_1 (id=?) LEFT-JOIN']
+baseline 'A000045' hits=1 ms=[1.09, 0.569, 0.509, 0.432, 0.52] median=0.520
+rebuilt 'A000045' hits=1 ms=[0.438, 0.399, 0.418, 0.365, 0.466] median=0.418
+baseline 'comment:polyomino' hits=585 ms=[734.394, 668.594, 576.631, 582.577, 582.353] median=582.577
+rebuilt 'comment:polyomino' hits=585 ms=[11.791, 10.247, 10.526, 10.999, 11.568] median=10.999
+baseline 'prefix:0,1,1,2,3' hits=408 ms=[601.472, 581.345, 564.151, 570.074, 582.483] median=581.345
+rebuilt 'prefix:0,1,1,2,3' hits=408 ms=[4.501, 4.198, 4.238, 3.881, 3.252] median=4.198
+baseline '*' hits=401133 ms=[276.367, 270.137, 269.727, 266.832, 275.356] median=270.137
+rebuilt '*' hits=401133 ms=[2.391, 2.319, 2.396, 2.35, 2.126] median=2.350

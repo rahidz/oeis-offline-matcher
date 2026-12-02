@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from collections.abc import Iterable, Iterator
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
 
+from .decimal_terms import format_decimal, parse_decimal
 from .models import SequenceRecord
-from .similarity import growth_rate
+from .similarity import growth_rate, variance
 
 
 def _compute_gcd(values: list[int]) -> int:
@@ -44,16 +46,6 @@ def _compute_gcd(values: list[int]) -> int:
     for v in values:
         g = math.gcd(g, abs(v))
     return g
-
-
-def _variance(values: list[int]) -> float | None:
-    if len(values) < 2:
-        return None
-    try:
-        mean = sum(values) / len(values)
-        return sum((v - mean) ** 2 for v in values) / len(values)
-    except OverflowError:
-        return None
 
 
 def _monotonic_flags(values: list[int]) -> tuple[int, int]:
@@ -104,25 +96,21 @@ def _first_diff_sign(values: list[int]) -> str:
 
 
 def _record_to_row(rec: SequenceRecord) -> tuple:
-    terms_text = ",".join(str(t) for t in rec.terms)
-    prefix5 = ",".join(str(t) for t in rec.terms[:5])
+    terms = [format_decimal(t) for t in rec.terms]
     # Shifted prefixes support "start at index k" expanded combo searches.
-    # Keep them small (5 terms) and fixed-shift (k<=5) so the DB stays portable
-    # and query-time logic can remain fully offline and deterministic.
-    prefix5_1 = ",".join(str(t) for t in rec.terms[1:6]) if len(rec.terms) >= 6 else None
-    prefix5_2 = ",".join(str(t) for t in rec.terms[2:7]) if len(rec.terms) >= 7 else None
-    prefix5_3 = ",".join(str(t) for t in rec.terms[3:8]) if len(rec.terms) >= 8 else None
-    prefix5_4 = ",".join(str(t) for t in rec.terms[4:9]) if len(rec.terms) >= 9 else None
-    prefix5_5 = ",".join(str(t) for t in rec.terms[5:10]) if len(rec.terms) >= 10 else None
-    min_val = str(min(rec.terms)) if rec.terms else None
-    max_val = str(max(rec.terms)) if rec.terms else None
-    gcd_val = str(_compute_gcd(rec.terms)) if rec.terms else None
+    prefixes = [",".join(terms[:5]), *(
+        ",".join(terms[k:k + 5]) if len(terms) >= k + 5 else None
+        for k in range(1, 6)
+    )]
+    min_val = format_decimal(min(rec.terms)) if terms else None
+    max_val = format_decimal(max(rec.terms)) if terms else None
+    gcd_val = format_decimal(_compute_gcd(rec.terms)) if terms else None
     nondecr, nonincr = _monotonic_flags(rec.terms)
     sign_pat = _sign_pattern(rec.terms)
     first_diff = _first_diff_sign(rec.terms)
     nonzero_count = sum(1 for t in rec.terms if t != 0)
-    var_val = _variance(rec.terms)
-    diff_var = _variance([rec.terms[i + 1] - rec.terms[i] for i in range(len(rec.terms) - 1)]) if len(rec.terms) > 1 else None
+    var_val = variance(rec.terms)
+    diff_var = variance([rec.terms[i + 1] - rec.terms[i] for i in range(len(rec.terms) - 1)]) if len(rec.terms) > 1 else None
     offset0 = rec.offset[0] if rec.offset else None
     offset1 = rec.offset[1] if rec.offset and len(rec.offset) > 1 else None
     has_formula = 1 if rec.has_formula else 0 if rec.has_formula is not None else None
@@ -131,19 +119,14 @@ def _record_to_row(rec: SequenceRecord) -> tuple:
     return (
         rec.id,
         rec.length,
-        terms_text,
+        ",".join(terms),
         rec.name,
         rec.formula,
         ",".join(rec.keywords) if rec.keywords else None,
         offset0,
         offset1,
         has_formula,
-        prefix5,
-        prefix5_1,
-        prefix5_2,
-        prefix5_3,
-        prefix5_4,
-        prefix5_5,
+        *prefixes,
         min_val,
         max_val,
         gcd_val,
@@ -161,6 +144,10 @@ def _record_to_row(rec: SequenceRecord) -> tuple:
 def init_db(db_path: Path, *, create_indexes: bool = True) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='search_catalog_state'").fetchone():
+            conn.execute("DELETE FROM search_catalog_state")
+        elif conn.execute("SELECT 1 FROM sqlite_schema WHERE name='search_profiles'").fetchone():
+            conn.execute("DELETE FROM search_profiles")
         conn.execute("DROP TABLE IF EXISTS sequences")
         conn.execute("DROP TABLE IF EXISTS affine_signatures")
         conn.execute(
@@ -231,10 +218,8 @@ def ensure_db_indexes(db_path: Path, *, analyze: bool = False) -> dict[str, obje
         if has_col("gcd_val"):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_gcd ON sequences(gcd_val)")
         if has_col("sign_pattern"):
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_sign ON sequences(sign_pattern)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_sign_id ON sequences(sign_pattern, id)")
         if has_col("first_diff_sign"):
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_first_diff ON sequences(first_diff_sign)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_first_diff_id ON sequences(first_diff_sign, id)")
         if has_col("nonzero_count"):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_nonzero ON sequences(nonzero_count)")
@@ -245,6 +230,9 @@ def ensure_db_indexes(db_path: Path, *, analyze: bool = False) -> dict[str, obje
         if has_col("diff_var"):
             conn.execute("CREATE INDEX IF NOT EXISTS idx_diff_var ON sequences(diff_var)")
 
+        # Their leading columns are already covered by the composite indexes.
+        conn.execute("DROP INDEX IF EXISTS idx_sign")
+        conn.execute("DROP INDEX IF EXISTS idx_first_diff")
         if analyze:
             conn.execute("ANALYZE")
 
@@ -293,10 +281,8 @@ def missing_recommended_indexes(db_path: Path) -> list[str]:
     if "gcd_val" in cols:
         required.add("idx_gcd")
     if "sign_pattern" in cols:
-        required.add("idx_sign")
         required.add("idx_sign_id")
     if "first_diff_sign" in cols:
-        required.add("idx_first_diff")
         required.add("idx_first_diff_id")
     if "nonzero_count" in cols:
         required.add("idx_nonzero")
@@ -336,7 +322,7 @@ def ensure_prefix_shifts(db_path: Path, *, max_shift: int = 5, batch_size: int =
     max_shift = int(max_shift)
     cols_needed = [f"prefix5_{k}" for k in range(1, max_shift + 1)]
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         cols = {row[1] for row in conn.execute("PRAGMA table_info(sequences)").fetchall()}
 
@@ -364,7 +350,7 @@ def ensure_prefix_shifts(db_path: Path, *, max_shift: int = 5, batch_size: int =
                 out: list[int] = []
                 for p in parts:
                     try:
-                        out.append(int(p))
+                        out.append(parse_decimal(p))
                     except ValueError:
                         break
                 return out
@@ -381,7 +367,7 @@ def ensure_prefix_shifts(db_path: Path, *, max_shift: int = 5, batch_size: int =
                 for k in range(1, max_shift + 1):
                     if f"prefix5_{k}" not in update_cols:
                         continue
-                    values.append(",".join(str(t) for t in terms[k : k + 5]) if len(terms) >= k + 5 else None)
+                    values.append(",".join(format_decimal(t) for t in terms[k : k + 5]) if len(terms) >= k + 5 else None)
                 batch.append(tuple(values + [seq_id]))
                 if len(batch) >= int(batch_size):
                     conn.executemany(sql, batch)
@@ -418,24 +404,26 @@ def write_records(records: Iterable[SequenceRecord], db_path: Path, *, batch_siz
     Insert SequenceRecord items into SQLite. Returns count inserted.
     Overwrites existing rows with the same id.
     """
-    total = 0
-    with closing(sqlite3.connect(db_path)) as conn:
+    with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=OFF")
+        return _write_records(conn, records, batch_size=batch_size)
 
-        batch: list[tuple] = []
-        for rec in records:
-            batch.append(_record_to_row(rec))
-            if len(batch) >= batch_size:
-                _insert_batch(conn, batch)
-                total += len(batch)
-                batch.clear()
 
-        if batch:
+def _write_records(
+    conn: sqlite3.Connection, records: Iterable[SequenceRecord], *, batch_size: int = 5000
+) -> int:
+    total = 0
+    batch: list[tuple] = []
+    for rec in records:
+        batch.append(_record_to_row(rec))
+        if len(batch) >= batch_size:
             _insert_batch(conn, batch)
             total += len(batch)
-
-        conn.commit()
+            batch.clear()
+    if batch:
+        _insert_batch(conn, batch)
+        total += len(batch)
     return total
 
 
@@ -481,98 +469,68 @@ def _insert_batch(conn: sqlite3.Connection, rows: list[tuple]) -> None:
     )
 
 
+_RECORD_COLUMNS = ("id", "terms", "length", "name", "formula", "keywords", "offset0", "offset1", "has_formula")
+
+
+def _column_names(conn: sqlite3.Connection) -> set[str]:
+    return {row[1] for row in conn.execute("PRAGMA table_info(sequences)")}
+
+
+def _record_columns(columns: set[str]) -> str:
+    return ", ".join(col if col in columns else f"NULL AS {col}" for col in _RECORD_COLUMNS)
+
+
+def _sequence_record(row: sqlite3.Row) -> SequenceRecord:
+    offset = (
+        (int(row["offset0"]), int(row["offset1"]) if row["offset1"] is not None else None)
+        if row["offset0"] is not None else None
+    )
+    formula = row["formula"]
+    has_formula = bool(row["has_formula"]) if row["has_formula"] is not None else True if formula else None
+    return SequenceRecord(
+        id=row["id"],
+        terms=[parse_decimal(x) for x in row["terms"].split(",")] if row["terms"] else [],
+        length=row["length"],
+        name=row["name"],
+        formula=formula,
+        keywords=row["keywords"].split(",") if row["keywords"] else None,
+        offset=offset,
+        has_formula=has_formula,
+    )
+
+
 def iter_sequences(db_path: Path) -> Iterator[SequenceRecord]:
-    """
-    Stream sequences from SQLite as SequenceRecord objects.
-    """
-    with sqlite3.connect(db_path) as conn:
+    """Stream records in deterministic OEIS ID order."""
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
-        has_kw = _has_column(conn, "keywords")
-        has_off = _has_column(conn, "offset0")
-        has_formula_flag = _has_column(conn, "has_formula")
-        has_formula_text = _has_column(conn, "formula")
-        select_fields = ["id", "terms", "length", "name"]
-        if has_formula_text:
-            select_fields.append("formula")
-        if has_kw:
-            select_fields.append("keywords")
-        if has_off:
-            select_fields.extend(["offset0", "offset1"])
-        if has_formula_flag:
-            select_fields.append("has_formula")
-        select = ", ".join(select_fields)
-        # Deterministic ordering matters for reproducibility and for "best-effort"
-        # time-capped searches that may stop early.
-        for row in conn.execute(f"SELECT {select} FROM sequences ORDER BY id ASC"):
-            terms = [int(x) for x in row["terms"].split(",")] if row["terms"] else []
-            offset = None
-            if has_off and row["offset0"] is not None:
-                offset = (int(row["offset0"]), int(row["offset1"]) if "offset1" in row.keys() else None)
-            formula_val = row["formula"] if has_formula_text else None
-            has_formula_val = None
-            if has_formula_flag and "has_formula" in row.keys() and row["has_formula"] is not None:
-                has_formula_val = bool(row["has_formula"])
-            elif formula_val:
-                has_formula_val = True
-            yield SequenceRecord(
-                id=row["id"],
-                terms=terms,
-                length=row["length"],
-                name=row["name"],
-                formula=formula_val,
-                keywords=row["keywords"].split(",") if has_kw and row["keywords"] else None,
-                offset=offset,
-                has_formula=has_formula_val,
+        select = _record_columns(_column_names(conn))
+        for row in conn.execute(f"SELECT {select} FROM sequences ORDER BY id"):
+            yield _sequence_record(row)
+
+
+def get_sequences_by_ids(db_path: Path, seq_ids: Iterable[str]) -> dict[str, SequenceRecord]:
+    """Fetch a set of records using one connection, querying at most 900 IDs at a time."""
+    ids = list(dict.fromkeys(seq_id for seq_id in seq_ids if seq_id))
+    if not ids:
+        return {}
+    records = {}
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        select = _record_columns(_column_names(conn))
+        for start in range(0, len(ids), 900):
+            batch = ids[start:start + 900]
+            params = ",".join("?" for _ in batch)
+            records.update(
+                (row["id"], _sequence_record(row))
+                for row in conn.execute(f"SELECT {select} FROM sequences WHERE id IN ({params})", batch)
             )
+    return records
 
 
 def get_sequence_by_id(db_path: Path, seq_id: str) -> SequenceRecord | None:
-    """
-    Fetch a single SequenceRecord by OEIS id (e.g., "A000045"), or None if missing.
-
-    Intended for CLI features like "seed these candidates" without requiring a full scan.
-    """
-    if not seq_id:
-        return None
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        has_kw = _has_column(conn, "keywords")
-        has_off = _has_column(conn, "offset0")
-        has_formula_flag = _has_column(conn, "has_formula")
-        has_formula_text = _has_column(conn, "formula")
-        select_fields = ["id", "terms", "length", "name"]
-        if has_formula_text:
-            select_fields.append("formula")
-        if has_kw:
-            select_fields.append("keywords")
-        if has_off:
-            select_fields.extend(["offset0", "offset1"])
-        if has_formula_flag:
-            select_fields.append("has_formula")
-        select = ", ".join(select_fields)
-        row = conn.execute(f"SELECT {select} FROM sequences WHERE id = ?", (seq_id,)).fetchone()
-        if not row:
-            return None
-        terms = [int(x) for x in row["terms"].split(",")] if row["terms"] else []
-        offset = None
-        if has_off and row["offset0"] is not None:
-            offset = (int(row["offset0"]), int(row["offset1"]) if "offset1" in row.keys() else None)
-        formula_val = row["formula"] if has_formula_text else None
-        has_formula_val = None
-        if has_formula_flag and "has_formula" in row.keys() and row["has_formula"] is not None:
-            has_formula_val = bool(row["has_formula"])
-        elif formula_val:
-            has_formula_val = True
-        return SequenceRecord(
-            id=row["id"],
-            terms=terms,
-            length=row["length"],
-            name=row["name"],
-            formula=formula_val,
-            keywords=row["keywords"].split(",") if has_kw and row["keywords"] else None,
-            offset=offset,
-            has_formula=has_formula_val,
-        )
+    """Fetch one record by OEIS ID, or None if absent."""
+    return get_sequences_by_ids(db_path, [seq_id]).get(seq_id)
 
 
 def iter_sequences_filtered(
@@ -597,30 +555,20 @@ def iter_sequences_filtered(
     """
     Stream sequences filtered by stored invariants.
     """
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
-        has_kw = _has_column(conn, "keywords")
-        has_var = _has_column(conn, "var")
-        has_dvar = _has_column(conn, "diff_var")
-        has_growth = _has_column(conn, "growth_rate")
-        has_off = _has_column(conn, "offset0")
-        has_formula_flag = _has_column(conn, "has_formula")
-        has_formula_text = _has_column(conn, "formula")
-        has_sign = _has_column(conn, "sign_pattern")
-        has_first_diff = _has_column(conn, "first_diff_sign")
-        has_nonzero = _has_column(conn, "nonzero_count")
-        # Drop variance/growth filters if columns not present (older DBs)
-        if not has_var:
+        columns = _column_names(conn)
+        if "var" not in columns:
             var_min = var_max = None
-        if not has_dvar:
+        if "diff_var" not in columns:
             diff_var_min = diff_var_max = None
-        if not has_growth:
+        if "growth_rate" not in columns:
             growth_min = growth_max = None
-        if not has_sign:
+        if "sign_pattern" not in columns:
             sign_pattern = None
-        if not has_first_diff:
+        if "first_diff_sign" not in columns:
             first_diff_sign = None
-        if not has_nonzero:
+        if "nonzero_count" not in columns:
             nonzero_min = nonzero_max = None
 
         clauses = []
@@ -669,16 +617,7 @@ def iter_sequences_filtered(
         if clauses:
             where = "WHERE " + " AND ".join(clauses)
 
-        select_fields = ["id", "terms", "length", "name"]
-        if has_formula_text:
-            select_fields.append("formula")
-        if has_kw:
-            select_fields.append("keywords")
-        if has_off:
-            select_fields.extend(["offset0", "offset1"])
-        if has_formula_flag:
-            select_fields.append("has_formula")
-        select = ", ".join(select_fields)
+        select = _record_columns(columns)
         query = f"SELECT {select} FROM sequences {where}"
 
         if order_by_length_distance_to is not None:
@@ -694,26 +633,7 @@ def iter_sequences_filtered(
             params.append(int(limit))
 
         for row in conn.execute(query, params):
-            terms = [int(x) for x in row["terms"].split(",")] if row["terms"] else []
-            offset = None
-            if has_off and row["offset0"] is not None:
-                offset = (int(row["offset0"]), int(row["offset1"]) if "offset1" in row.keys() else None)
-            formula_val = row["formula"] if has_formula_text else None
-            has_formula_val = None
-            if has_formula_flag and "has_formula" in row.keys() and row["has_formula"] is not None:
-                has_formula_val = bool(row["has_formula"])
-            elif formula_val:
-                has_formula_val = True
-            yield SequenceRecord(
-                id=row["id"],
-                terms=terms,
-                length=row["length"],
-                name=row["name"],
-                formula=formula_val,
-                keywords=row["keywords"].split(",") if has_kw and row["keywords"] else None,
-                offset=offset,
-                has_formula=has_formula_val,
-            )
+            yield _sequence_record(row)
 
 
 def iter_sequences_by_prefix(
@@ -732,23 +652,10 @@ def iter_sequences_by_prefix(
         return
 
     prefix_len = min(len(prefix_terms), 5)
-    prefix_txt = ",".join(str(t) for t in prefix_terms[:prefix_len])
-    with sqlite3.connect(db_path) as conn:
+    prefix_txt = ",".join(format_decimal(t) for t in prefix_terms[:prefix_len])
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
-        has_kw = _has_column(conn, "keywords")
-        has_off = _has_column(conn, "offset0")
-        has_formula_flag = _has_column(conn, "has_formula")
-        has_formula_text = _has_column(conn, "formula")
-        select_fields = ["id", "terms", "length", "name"]
-        if has_formula_text:
-            select_fields.append("formula")
-        if has_kw:
-            select_fields.append("keywords")
-        if has_off:
-            select_fields.extend(["offset0", "offset1"])
-        if has_formula_flag:
-            select_fields.append("has_formula")
-        select = ", ".join(select_fields)
+        select = _record_columns(_column_names(conn))
         if prefix_len >= 5:
             where = "prefix5 = ?"
             params = (prefix_txt,)
@@ -764,80 +671,45 @@ def iter_sequences_by_prefix(
             where += " AND id > ?"
             params = (*params, after_id)
         for row in conn.execute(f"SELECT {select} FROM sequences WHERE {where} ORDER BY id", params):
-            terms = [int(x) for x in row["terms"].split(",")] if row["terms"] else []
-            offset = None
-            if has_off and row["offset0"] is not None:
-                offset = (int(row["offset0"]), int(row["offset1"]) if "offset1" in row.keys() else None)
-            formula_val = row["formula"] if has_formula_text else None
-            has_formula_val = None
-            if has_formula_flag and "has_formula" in row.keys() and row["has_formula"] is not None:
-                has_formula_val = bool(row["has_formula"])
-            elif formula_val:
-                has_formula_val = True
-            yield SequenceRecord(
-                id=row["id"],
-                terms=terms,
-                length=row["length"],
-                name=row["name"],
-                formula=formula_val,
-                keywords=row["keywords"].split(",") if has_kw and row["keywords"] else None,
-                offset=offset,
-                has_formula=has_formula_val,
-            )
+            yield _sequence_record(row)
 
 
-def db_stats(db_path: Path) -> Optional[dict]:
+def db_stats(db_path: Path) -> dict | None:
     if not db_path.exists():
         return None
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         cur = conn.execute("SELECT COUNT(*), MIN(length), MAX(length) FROM sequences")
         count, min_len, max_len = cur.fetchone()
         return {"count": count, "min_length": min_len, "max_length": max_len}
 
 
-_INVARIANT_STATS_CACHE: dict[str, dict] = {}
+def _file_fingerprint(path: Path) -> tuple[int, ...] | None:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def invariant_stats(db_path: Path) -> dict:
-    """
-    Return coarse histograms over a few stored invariants.
+    """Return coarse histograms and invalidate them on replacement or WAL writes."""
+    path = Path(db_path).resolve()
+    db = _file_fingerprint(path)
+    if db is None:
+        return {"total": 0, "sign_pattern": {}, "first_diff_sign": {}}
+    return _invariant_stats(path, db, _file_fingerprint(Path(f"{path}-wal")))
 
-    Intended for scoring heuristics like "rarity of invariants" without scanning
-    the full DB per query.
-    """
-    key = str(Path(db_path).resolve())
-    cached = _INVARIANT_STATS_CACHE.get(key)
-    if cached is not None:
-        return cached
 
-    stats: dict[str, object] = {"total": 0, "sign_pattern": {}, "first_diff_sign": {}}
-    if not Path(db_path).exists():
-        _INVARIANT_STATS_CACHE[key] = stats
-        return stats
-
-    with sqlite3.connect(db_path) as conn:
-        total = conn.execute("SELECT COUNT(*) FROM sequences").fetchone()[0]
-        stats["total"] = int(total or 0)
-
-        if _has_column(conn, "sign_pattern"):
-            sign_counts = {
-                str(sp): int(n)
-                for sp, n in conn.execute("SELECT sign_pattern, COUNT(*) FROM sequences GROUP BY sign_pattern")
-                if sp is not None
-            }
-            stats["sign_pattern"] = sign_counts
-        if _has_column(conn, "first_diff_sign"):
-            diff_counts = {
-                str(fd): int(n)
-                for fd, n in conn.execute("SELECT first_diff_sign, COUNT(*) FROM sequences GROUP BY first_diff_sign")
-                if fd is not None
-            }
-            stats["first_diff_sign"] = diff_counts
-
-    _INVARIANT_STATS_CACHE[key] = stats
+@lru_cache(maxsize=8)
+def _invariant_stats(path: Path, db: tuple[int, ...], wal: tuple[int, ...] | None) -> dict:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
+        stats = {"total": conn.execute("SELECT COUNT(*) FROM sequences").fetchone()[0]}
+        available = _column_names(conn)
+        for col in ("sign_pattern", "first_diff_sign"):
+            stats[col] = {
+                value: count for value, count in conn.execute(
+                    f"SELECT {col}, COUNT(*) FROM sequences WHERE {col} IS NOT NULL GROUP BY {col}"
+                )
+            } if col in available else {}
     return stats
-
-
-def _has_column(conn: sqlite3.Connection, column: str) -> bool:
-    cur = conn.execute("PRAGMA table_info(sequences)")
-    return any(row[1] == column for row in cur.fetchall())

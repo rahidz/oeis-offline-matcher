@@ -56,3 +56,23 @@ def test_prefix_index_build_respects_deadline(tmp_path: Path):
     # We should have at least one id in the partially built index, but not all.
     assert 0 < len(idx.ids) < 4
 
+
+
+def test_shifted_prefix_cache_reuses_wider_index_and_invalidates_on_db_swap(tmp_path):
+    from oeis_matcher.combination_search import _get_shifted_prefix_index
+    from oeis_matcher.storage import ensure_prefix_shifts
+
+    stripped = tmp_path / "stripped.txt"
+    db = tmp_path / "oeis.db"
+    stripped.write_text("A000001 1,2,3,4,5,6,7\n")
+    build_index(stripped, None, None, db)
+    ensure_prefix_shifts(db, max_shift=2)
+    wide = _get_shifted_prefix_index(db, 5, 2)
+    assert wide.shifts == (0, 1, 2)
+    assert _get_shifted_prefix_index(db, 5, 1) is wide
+
+    stripped.write_text("A000002 1,2,3,4,5,6,7\n")
+    build_index(stripped, None, None, db)
+    current = _get_shifted_prefix_index(db, 5, 1)
+    assert current is not wide
+    assert current.ids == ["A000002"]

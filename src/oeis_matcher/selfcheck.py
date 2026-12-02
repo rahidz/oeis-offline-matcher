@@ -4,6 +4,7 @@ import json
 import random
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -163,18 +164,10 @@ def run_regressions(
     return results, summary
 
 
-def _max_id_num(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT MAX(CAST(substr(id,2) AS INTEGER)) FROM sequences").fetchone()
-    return int(row[0] or 0)
-
-def _min_id_num(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT MIN(CAST(substr(id,2) AS INTEGER)) FROM sequences").fetchone()
-    return int(row[0] or 0)
-
-
 def _pick_id(
     conn: sqlite3.Connection,
     rng: random.Random,
+    id_bounds: tuple[int, int],
     *,
     min_length: int,
     stride: int = 1,
@@ -184,19 +177,15 @@ def _pick_id(
     Pick an OEIS id like A012345 without `ORDER BY RANDOM()` (slow on big tables).
     """
     stride = max(int(stride), 1)
-    min_num = _min_id_num(conn)
-    max_num = _max_id_num(conn)
+    min_num, max_num = id_bounds
     if max_num <= 0:
         raise RuntimeError("No sequences found in DB (is the index built?)")
 
+    # Choose a random multiple of stride within the numeric A-number range.
+    kmin = (min_num + stride - 1) // stride
+    kmax = max(kmin, max_num // stride)
     for _ in range(max_tries):
-        # Choose a random multiple of `stride` within the numeric A-number range.
-        # Use ceil(min/stride) so `probe` isn't always below the true minimum.
-        kmin = (min_num + stride - 1) // stride
-        kmax = max_num // stride
-        if kmax < kmin:
-            kmax = kmin
-        k = rng.randint(kmin, max(kmax, kmin))
+        k = rng.randint(kmin, kmax)
         start = k * stride
         probe = f"A{start:06d}"
         if stride == 1:
@@ -274,8 +263,14 @@ def run_random_combo_trials(
     results: list[RandomComboTrialResult] = []
     ok_total = 0
     fail_total = 0
+    if max(int(trials), int(pointwise_trials), int(convolution_trials)) <= 0:
+        return [], {"trials": 0, "passes": 0, "fails": 0}
 
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn:
+        bounds = conn.execute(
+            "SELECT MIN(CAST(substr(id,2) AS INTEGER)), MAX(CAST(substr(id,2) AS INTEGER)) FROM sequences"
+        ).fetchone()
+        id_bounds = (bounds[0] or 0, bounds[1] or 0)
         for _i in range(int(trials)):
             if do_pairs:
                 # Resample until the constructed query isn't too degenerate; otherwise there may be
@@ -288,12 +283,12 @@ def run_random_combo_trials(
                     remaining_s = float(pair_max_time_s) - (time.perf_counter() - t0)
                     if remaining_s <= 0:
                         break
-                    id1 = _pick_id(conn, rng, min_length=min_length, stride=scan_stride)
-                    id2 = _pick_id(conn, rng, min_length=min_length, stride=scan_stride)
+                    id1 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=scan_stride)
+                    id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=scan_stride)
                     for _ in range(50):
                         if id2 != id1:
                             break
-                        id2 = _pick_id(conn, rng, min_length=min_length, stride=scan_stride)
+                        id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=scan_stride)
                     if id2 == id1:
                         raise RuntimeError("Failed to pick two distinct ids for a pair trial")
 
@@ -351,12 +346,12 @@ def run_random_combo_trials(
 
             if do_triples:
                 t0 = time.perf_counter()
-                id1 = _pick_id(conn, rng, min_length=min_length, stride=1)
-                id2 = _pick_id(conn, rng, min_length=min_length, stride=1)
-                id3 = _pick_id(conn, rng, min_length=min_length, stride=1)
+                id1 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
+                id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
+                id3 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
                 ids = list(dict.fromkeys([id1, id2, id3]))
                 while len(ids) < 3:
-                    ids.append(_pick_id(conn, rng, min_length=min_length, stride=1))
+                    ids.append(_pick_id(conn, rng, id_bounds, min_length=min_length, stride=1))
                     ids = list(dict.fromkeys(ids))
                 id1, id2, id3 = ids[:3]
 
@@ -427,12 +422,12 @@ def run_random_combo_trials(
             for _attempt in range(80):
                 if (time.perf_counter() - t0) > float(pointwise_max_time_s):
                     break
-                id1 = _pick_id(conn, rng, min_length=min_length, stride=1)
-                id2 = _pick_id(conn, rng, min_length=min_length, stride=1)
+                id1 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
+                id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
                 for _ in range(50):
                     if id2 != id1:
                         break
-                    id2 = _pick_id(conn, rng, min_length=min_length, stride=1)
+                    id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
                 if id2 == id1:
                     continue
 
@@ -490,12 +485,12 @@ def run_random_combo_trials(
                 if (time.perf_counter() - t0) > float(convolution_max_time_s):
                     break
                 op = rng.choice(["cauchy", "dirichlet"])
-                id1 = _pick_id(conn, rng, min_length=min_length, stride=1)
-                id2 = _pick_id(conn, rng, min_length=min_length, stride=1)
+                id1 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
+                id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
                 for _ in range(50):
                     if id2 != id1:
                         break
-                    id2 = _pick_id(conn, rng, min_length=min_length, stride=1)
+                    id2 = _pick_id(conn, rng, id_bounds, min_length=min_length, stride=1)
                 if id2 == id1:
                     continue
 

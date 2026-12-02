@@ -7,6 +7,7 @@ dist/
 data/raw/
 data/processed/
 /data/investigations.sqlite3*
+/data/web-checkpoints/
 *.gz
 *.pyc
 .DS_Store

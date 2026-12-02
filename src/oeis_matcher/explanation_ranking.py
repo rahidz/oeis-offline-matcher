@@ -40,7 +40,6 @@ def parse_family_quotas(text: str) -> Dict[str, int]:
 
 @dataclass(frozen=True)
 class _Entry:
-    family: str
     score: float
     length: int
     stable: str
@@ -86,17 +85,16 @@ def _combo_key(fam: str, m: CombinationMatch) -> tuple:
         # component set does not flood top-N with tiny algebraic variations.
         return ("linear", len(m.ids), comps_sorted)
     if fam == "pointwise":
-        expr = _norm_text(m.expression)
-        if "gcd(" in expr:
-            op = "gcd"
-        elif "lcm(" in expr:
-            op = "lcm"
-        else:
-            op = "mul"
+        op = m.operator
+        if not op:
+            expr = _norm_text(m.expression)
+            op = "gcd" if "gcd(" in expr else "lcm" if "lcm(" in expr else "mul"
         return ("pointwise", op, comps_sorted)
     if fam == "convolution":
-        expr = _norm_text(m.expression)
-        op = "dirichlet" if ("⋆" in expr or "star" in expr) else "cauchy"
+        op = m.operator
+        if not op:
+            expr = _norm_text(m.expression)
+            op = "dirichlet" if ("⋆" in expr or "star" in expr) else "cauchy"
         return ("convolution", op, comps_sorted)
     if fam == "modclass":
         # Residue-class order matters, so keep source order.
@@ -114,7 +112,6 @@ def _to_entries(
     if transform_matches:
         out["transform"] = [
             _Entry(
-                family="transform",
                 score=evidence_score(m.score, m.evidence),
                 length=int(m.length),
                 stable=f"{m.id}:{m.match_type}:{_norm_text(m.transform_desc or m.explanation)}",
@@ -129,7 +126,6 @@ def _to_entries(
             continue
         out[fam] = [
             _Entry(
-                family=fam,
                 score=evidence_score(m.score, m.evidence),
                 length=int(m.length),
                 stable=f"{','.join(m.ids)}:{_norm_text(m.expression)}",
@@ -177,11 +173,11 @@ def rerank_explanations(
     def _sort_key(e: _Entry) -> tuple:
         return (-e.score, -e.length, e.stable)
 
-    for fam in FAMILY_ORDER:
-        arr = raw.get(fam)
-        if not arr:
+    families = dict.fromkeys((*FAMILY_ORDER, *raw))
+    for fam in families:
+        if fam not in raw:
             continue
-        arr_sorted = sorted(arr, key=_sort_key)
+        arr_sorted = sorted(raw[fam], key=_sort_key)
         if not diversity:
             staged[fam] = arr_sorted
             continue
@@ -193,27 +189,7 @@ def rerank_explanations(
                 continue
             seen_local.add(e.dedupe_key)
             uniq.append(e)
-        if uniq:
-            staged[fam] = uniq
-
-    for fam in raw.keys():
-        if fam in staged:
-            continue
-        arr = raw[fam]
-        arr_sorted = sorted(arr, key=_sort_key)
-        if not diversity:
-            staged[fam] = arr_sorted
-            continue
-        seen_local: set[tuple] = set()
-        uniq: list[_Entry] = []
-        for e in arr_sorted:
-            if e.dedupe_key in seen_local:
-                dedupe_dropped += 1
-                continue
-            seen_local.add(e.dedupe_key)
-            uniq.append(e)
-        if uniq:
-            staged[fam] = uniq
+        staged[fam] = uniq
 
     total = sum(len(v) for v in staged.values())
     out_limit = total if (limit is None or int(limit) <= 0) else min(int(limit), total)

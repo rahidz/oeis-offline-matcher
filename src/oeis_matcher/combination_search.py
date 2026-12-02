@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import time
+from contextlib import closing
+from functools import lru_cache
 from fractions import Fraction
 from dataclasses import dataclass
-from itertools import combinations, combinations_with_replacement, product
+from itertools import combinations, combinations_with_replacement, islice, product
 import heapq
 import math
 import sqlite3
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
+from .decimal_terms import format_decimal, parse_decimal
 from .evidence import evidence_score, exact_evidence
 from .models import CombinationMatch, SequenceQuery, SequenceRecord
 from .search_cursor import SearchCursor
+from .storage import _file_fingerprint
 from .transforms import diff_transform, partial_sum_transform
 
 
@@ -59,7 +63,20 @@ class PrefixIndex:
     last_id: str | None = None
 
 
-_PREFIX_INDEX_CACHE: dict[tuple[str, int], PrefixIndex] = {}
+_PREFIX_INDEX_CACHE: dict = {}
+
+
+def _cached_prefix_index(cache: dict, db_path: Path, prefix_len: int, create, *, max_shift: int = 0):
+    path = db_path.resolve()
+    identity = _file_fingerprint(path), _file_fingerprint(Path(f"{path}-wal"))
+    key = path, prefix_len
+    old_identity, index = cache.get(key, (None, None))
+    if identity != old_identity or max_shift > getattr(index, "max_shift", 0):
+        index = create()
+        # Each index can hold a full catalog; keep only the most recent DB.
+        cache.clear()
+        cache[key] = identity, index
+    return index
 
 
 def _prefix_col_name(prefix_len: int, shift: int) -> str:
@@ -100,7 +117,7 @@ class ShiftedPrefixIndex:
     last_id: str | None = None
 
 
-_SHIFTED_PREFIX_INDEX_CACHE: dict[tuple[str, int, int], ShiftedPrefixIndex] = {}
+_SHIFTED_PREFIX_INDEX_CACHE: dict = {}
 
 
 def _get_shifted_prefix_index(
@@ -120,17 +137,10 @@ def _get_shifted_prefix_index(
     """
     prefix_len = int(prefix_len)
     max_shift = max(0, int(max_shift))
-    key = (str(Path(db_path).resolve()), prefix_len, max_shift)
-    cached = _SHIFTED_PREFIX_INDEX_CACHE.get(key)
-    if cached is not None:
-        if cached.complete:
-            return cached
-        if deadline_s is not None and time_fn() >= deadline_s:
-            return cached
-        index = cached
-    else:
+
+    def create():
         # Detect which shift columns exist (older DBs won't have prefix5_k).
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(sequences)").fetchall()}
         shifts_avail: list[int] = []
         for s in range(0, max_shift + 1):
@@ -140,7 +150,7 @@ def _get_shifted_prefix_index(
         if 0 not in shifts_avail:
             shifts_avail = [0]
 
-        index = ShiftedPrefixIndex(
+        return ShiftedPrefixIndex(
             prefix_len=prefix_len,
             max_shift=max_shift,
             shifts=tuple(shifts_avail),
@@ -152,15 +162,15 @@ def _get_shifted_prefix_index(
             complete=False,
             last_id=None,
         )
-        _SHIFTED_PREFIX_INDEX_CACHE[key] = index
 
+    index = _cached_prefix_index(_SHIFTED_PREFIX_INDEX_CACHE, db_path, prefix_len, create, max_shift=max_shift)
     if index.complete:
         return index
 
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(sqlite3.connect(db_path)) as conn:
         # Select only the columns we actually have.
         prefix_cols = [_prefix_col_name(prefix_len, s) for s in index.shifts]
+        shift_columns = tuple(enumerate(index.shifts, start=2))
         select_cols = ["id", "length", *prefix_cols]
         params: list[object] = [int(prefix_len)]
         sql = f"SELECT {', '.join(select_cols)} FROM sequences WHERE length >= ?"
@@ -172,7 +182,7 @@ def _get_shifted_prefix_index(
         for row in conn.execute(sql, params):
             if deadline_s is not None and time_fn() >= deadline_s:
                 return index
-            seq_id = row["id"]
+            seq_id = row[0]
             index.last_id = seq_id
 
             idx = len(index.ids)
@@ -181,11 +191,10 @@ def _get_shifted_prefix_index(
                 index.id_nums.append(int(str(seq_id)[1:]))
             except Exception:
                 index.id_nums.append(-1)
-            index.lengths.append(int(row["length"]))
+            index.lengths.append(int(row[1]))
 
-            for s in index.shifts:
-                col = _prefix_col_name(prefix_len, s)
-                key_txt = row[col] if col in row.keys() else None
+            for col, s in shift_columns:
+                key_txt = row[col]
                 if not key_txt:
                     index.prefixes_by_shift[s].append("")
                     continue
@@ -203,16 +212,8 @@ def _get_prefix_index(
     deadline_s: float | None = None,
     time_fn: Callable[[], float] = time.perf_counter,
 ) -> PrefixIndex:
-    key = (str(Path(db_path).resolve()), int(prefix_len))
-    cached = _PREFIX_INDEX_CACHE.get(key)
-    if cached is not None:
-        if cached.complete:
-            return cached
-        if deadline_s is not None and time_fn() >= deadline_s:
-            return cached
-        index = cached
-    else:
-        index = PrefixIndex(
+    def create():
+        return PrefixIndex(
             prefix_len=int(prefix_len),
             ids=[],
             id_nums=[],
@@ -222,8 +223,8 @@ def _get_prefix_index(
             complete=False,
             last_id=None,
         )
-        _PREFIX_INDEX_CACHE[key] = index
 
+    index = _cached_prefix_index(_PREFIX_INDEX_CACHE, db_path, int(prefix_len), create)
     if index.complete:
         return index
 
@@ -260,7 +261,7 @@ def _get_prefix_index(
                 return prefix5
         return prefix5[:cut_pos]
 
-    with sqlite3.connect(db_path) as conn:
+    with closing(sqlite3.connect(db_path)) as conn:
         conn.row_factory = sqlite3.Row
         params: list = [int(prefix_len)]
         sql = "SELECT id, length, prefix5 FROM sequences WHERE prefix5 IS NOT NULL AND length >= ?"
@@ -293,20 +294,17 @@ def _get_prefix_index(
     return index
 
 
-def _has_column(conn: sqlite3.Connection, column: str) -> bool:
-    cur = conn.execute("PRAGMA table_info(sequences)")
-    return any(row[1] == column for row in cur.fetchall())
-
-
 class _SequenceFetcher:
     def __init__(self, db_path: Path):
         self._conn = sqlite3.connect(db_path)
         self._conn.row_factory = sqlite3.Row
-        self._cache: dict[str, SequenceRecord | None] = {}
-        self._has_kw = _has_column(self._conn, "keywords")
-        self._has_off = _has_column(self._conn, "offset0")
-        self._has_formula_flag = _has_column(self._conn, "has_formula")
-        self._has_formula_text = _has_column(self._conn, "formula")
+        self.get = lru_cache(maxsize=4096)(self._get)
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(sequences)")}
+        self._has_kw = "keywords" in columns
+        self._has_off = "offset0" in columns
+        self._has_off1 = "offset1" in columns
+        self._has_formula_flag = "has_formula" in columns
+        self._has_formula_text = "formula" in columns
 
         select_fields = ["id", "terms", "length", "name"]
         if self._has_formula_text:
@@ -314,33 +312,34 @@ class _SequenceFetcher:
         if self._has_kw:
             select_fields.append("keywords")
         if self._has_off:
-            select_fields.extend(["offset0", "offset1"])
+            select_fields.append("offset0")
+        if self._has_off1:
+            select_fields.append("offset1")
         if self._has_formula_flag:
             select_fields.append("has_formula")
         self._select = ", ".join(select_fields)
         self._sql = f"SELECT {self._select} FROM sequences WHERE id = ?"
 
     def close(self) -> None:
+        self.get.cache_clear()
         self._conn.close()
 
-    def get(self, seq_id: str) -> SequenceRecord | None:
-        if seq_id in self._cache:
-            return self._cache[seq_id]
+    def _get(self, seq_id: str) -> SequenceRecord | None:
         row = self._conn.execute(self._sql, (seq_id,)).fetchone()
         if not row:
-            self._cache[seq_id] = None
             return None
-        terms = [int(x) for x in row["terms"].split(",")] if row["terms"] else []
+        terms = [parse_decimal(x) for x in row["terms"].split(",")] if row["terms"] else []
         offset = None
         if self._has_off and row["offset0"] is not None:
-            offset = (int(row["offset0"]), int(row["offset1"]) if "offset1" in row.keys() else None)
+            offset1 = row["offset1"] if self._has_off1 else None
+            offset = (int(row["offset0"]), int(offset1) if offset1 is not None else None)
         formula_val = row["formula"] if self._has_formula_text else None
         has_formula_val = None
-        if self._has_formula_flag and "has_formula" in row.keys() and row["has_formula"] is not None:
+        if self._has_formula_flag and row["has_formula"] is not None:
             has_formula_val = bool(row["has_formula"])
         elif formula_val:
             has_formula_val = True
-        rec = SequenceRecord(
+        return SequenceRecord(
             id=row["id"],
             terms=terms,
             length=int(row["length"]),
@@ -350,8 +349,6 @@ class _SequenceFetcher:
             offset=offset,
             has_formula=has_formula_val,
         )
-        self._cache[seq_id] = rec
-        return rec
 
 
 def _shift_str(k: int) -> str:
@@ -451,8 +448,8 @@ def resolve_component_transforms(names: Sequence[str] | None) -> list[ComponentT
 def _num_abs(val) -> float:
     try:
         return float(abs(val))
-    except Exception:
-        return abs(val)
+    except OverflowError:
+        return math.inf
 
 
 def _dedup_records_by_id(candidates: Sequence[SequenceRecord] | Iterable[SequenceRecord]) -> list[SequenceRecord]:
@@ -525,8 +522,8 @@ def _combo_score(length: int, coeffs: Sequence[int], shifts: Sequence[int], t_we
 
 def _fmt_coeff(c) -> str:
     if isinstance(c, Fraction) and c.denominator != 1:
-        return f"{c.numerator}/{c.denominator}"
-    return str(int(c)) if float(c).is_integer() else str(c)
+        return f"{format_decimal(c.numerator)}/{format_decimal(c.denominator)}"
+    return format_decimal(int(c)) if isinstance(c, (int, Fraction)) or float(c).is_integer() else str(c)
 
 
 def _format_expr(ids: Sequence[str], coeffs: Sequence, shifts: Sequence[int], t_names: Sequence[str]) -> str:
@@ -558,11 +555,11 @@ def _format_latex(ids: Sequence[str], coeffs: Sequence, shifts: Sequence[int], t
 
     def coeff_tex(c) -> str:
         if isinstance(c, Fraction) and c.denominator != 1:
-            return f"\\tfrac{{{c.numerator}}}{{{c.denominator}}}"
-        return str(int(c)) if float(c).is_integer() else str(c)
+            return f"\\tfrac{{{format_decimal(c.numerator)}}}{{{format_decimal(c.denominator)}}}"
+        return format_decimal(int(c)) if isinstance(c, (int, Fraction)) or float(c).is_integer() else str(c)
 
     parts = [f"{coeff_tex(c)}\\,{t_tex(tn, id_, s)}" for id_, c, s, tn in zip(ids, coeffs, shifts, t_names)]
-    return "a_{{n}} = " + " + ".join(parts)
+    return "a_{n} = " + " + ".join(parts)
 
 
 def _canonicalize_components(
@@ -779,42 +776,48 @@ def _normalize_linear_coeffs(coeffs: Sequence) -> tuple[int, ...]:
 
 
 def _infer_family_from_expression(expr: str) -> str:
+    # Compatibility for CombinationMatch values without operator metadata.
     e = (expr or "").lower()
-    if "gcd(" in e or "lcm(" in e:
+    _, _, body = e.partition(" = ")
+    if body.startswith(("gcd(", "lcm(")):
         return "pointwise"
-    if " = (" in e and (" ⋆ " in e or ")_n" in e):
+    if body.startswith("(") and (" ⋆ " in body or body.endswith(")_n")):
         return "convolution"
-    if "a(" in e and "n+" in e and ";" in e:
+    if e.startswith("a(") and ";" in e:
         return "modclass"
-    if "a(" in e and "n)" in e and ";" in e:
-        return "modclass"
+    if body.partition("*")[0].endswith(")"):
+        return "pointwise"
     return "linear"
 
 
 def _combination_symbolic_key(m: CombinationMatch, *, family_hint: str | None = None) -> tuple:
-    family = family_hint or _infer_family_from_expression(m.expression or "")
+    family = family_hint
+    if not family:
+        if m.operator in {"mul", "gcd", "lcm"}:
+            family = "pointwise"
+        elif m.operator in {"cauchy", "dirichlet"}:
+            family = "convolution"
+        else:
+            family = _infer_family_from_expression(m.expression)
     t_names = m.component_transforms or tuple("id" for _ in m.ids)
     comps = list(zip(m.ids, (int(s) for s in m.shifts), t_names))
 
-    if family in {"linear", "linear2", "linear3"}:
-        norm = _normalize_linear_coeffs(m.coeffs)
-        with_coeffs = [(c[0], int(c[1]), c[2], int(k)) for c, k in zip(comps, norm)]
-        with_coeffs.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-        return ("linear", tuple(with_coeffs))
+    if family in {"linear", "linear2", "linear3", "linear_pair", "linear_triple"}:
+        ordered = sorted(zip(comps, m.coeffs))
+        norm = _normalize_linear_coeffs([coeff for _comp, coeff in ordered])
+        return ("linear", tuple((*comp, coeff) for (comp, _), coeff in zip(ordered, norm)))
 
     if family == "pointwise":
-        # For ranking diversity we intentionally de-dup pointwise hits at the
-        # component-family level (id + transform), not by shift/op variants.
-        # Otherwise high-scoring gcd/lcm shift variants can flood out distinct
-        # component pairs.
+        # Keep distinct operators, but avoid flooding results with shift variants.
+        body = (m.expression or "").lower().partition(" = ")[2]
+        op = m.operator or next((op for op in ("gcd", "lcm") if body.startswith(f"{op}(")), "mul")
         comps_s = tuple(sorted((c[0], c[2]) for c in comps))
-        return ("pointwise", comps_s)
+        return ("pointwise", op, comps_s)
 
     if family == "convolution":
         expr = m.expression or ""
-        op = "dirichlet" if ("⋆" in expr or "star" in expr.lower()) else "cauchy"
-        comps_s = tuple(sorted((c[0], int(c[1]), c[2]) for c in comps))
-        return ("convolution", op, comps_s)
+        op = m.operator or ("dirichlet" if ("⋆" in expr or "star" in expr.lower()) else "cauchy")
+        return ("convolution", op, tuple(sorted(comps)))
 
     if family == "modclass":
         # Mod-class is order-sensitive by residue class.
@@ -854,22 +857,17 @@ def _rational_solution_is_pathological(
         return True
     if any(int(c.denominator) > max_denominator for c in nz):
         return True
-    l1 = sum(abs(float(c)) for c in nz)
-    if l1 > max_l1_coeff:
+    if sum(map(abs, nz)) > max_l1_coeff or not target:
+        return True
+    if any(len(seq) < len(target) for seq in components):
         return True
 
-    if not target:
-        return True
-    worst_ratio = 0.0
-    for i, want in enumerate(target):
-        contrib = 0.0
-        for c, seq in zip(coeffs, components):
-            if i >= len(seq):
-                return True
-            contrib += abs(float(c * seq[i]))
-        denom = abs(float(want)) + 1.0
-        worst_ratio = max(worst_ratio, contrib / denom)
-        if worst_ratio > max_cancel_ratio:
+    denominator = math.lcm(*(c.denominator for c in nz))
+    weights = [abs(c.numerator) * (denominator // c.denominator) for c in coeffs]
+    cancel_limit = Fraction(max_cancel_ratio) * denominator
+    for want, *values in zip(target, *components):
+        contrib = sum(w * abs(term) for w, term in zip(weights, values))
+        if contrib * cancel_limit.denominator > cancel_limit.numerator * (abs(want) + 1):
             return True
     return False
 
@@ -993,10 +991,6 @@ def _sorted_and_trim(
     dedupe_family: bool = True,
     family: str | None = None,
 ) -> list[CombinationMatch]:
-    def _family_key(m: CombinationMatch) -> tuple:
-        fam = family or _infer_family_from_expression(m.expression or "")
-        return _combination_symbolic_key(m, family_hint=fam)
-
     results.sort(
         key=lambda m: (
             -evidence_score(m.score, m.evidence),
@@ -1012,7 +1006,7 @@ def _sorted_and_trim(
     deduped: list[CombinationMatch] = []
     seen: set[tuple] = set()
     for m in results:
-        key = _family_key(m)
+        key = _combination_symbolic_key(m, family_hint=family)
         if key in seen:
             continue
         seen.add(key)
@@ -1055,78 +1049,76 @@ def _aligned_span(
     return n_min, length
 
 
-def _solve_rational_coeffs(slice1: Sequence[int], slice2: Sequence[int], target: Sequence[int], *, coeff_bound: int = 100) -> tuple[Fraction, Fraction] | None:
-    """
-    Solve for coefficients a,b over Q such that a*slice1 + b*slice2 == target.
-    Returns (a,b) as Fractions or None if no exact solution.
-    """
-    n = len(target)
-    if n < 2:
-        return None
-    s1 = list(slice1)
-    s2 = list(slice2)
-    t = list(target)
+def _aligned_rows(columns, starts, length):
+    return zip(*(islice(column, start, start + length) for column, start in zip(columns, starts)))
 
-    # Try consecutive pairs to find invertible 2x2
-    for i in range(n - 1):
-        a1, b1, y1 = s1[i], s2[i], t[i]
-        a2, b2, y2 = s1[i + 1], s2[i + 1], t[i + 1]
-        det = a1 * b2 - a2 * b1
-        if det == 0:
-            continue
-        a = Fraction(y1 * b2 - y2 * b1, det)
-        b = Fraction(a1 * y2 - a2 * y1, det)
-        if any(abs(x.numerator) > coeff_bound or x.denominator > coeff_bound for x in (a, b)):
-            continue
-        if all(Fraction(y) == a * Fraction(x) + b * Fraction(z) for x, z, y in zip(s1, s2, t)):
-            return a, b
+
+def _linear_pivots(rows, width):
+    """Choose independent rows over Q and return integer Cramer numerators and denominator."""
+    first = next((row for row in rows if any(row[:-1])), None)
+    if first is None:
+        return None
+    if width == 2:
+        x, y, v = first
+        for a, b, w in rows:
+            if det := x * b - y * a:
+                return (v * b - y * w, x * w - v * a), det
+        return None
+
+    x, y, z, v = first
+    for a, b, c, w in rows:
+        # Pivot on the first noncollinear pair, then look for a row outside its plane.
+        i, j, k = y * c - z * b, z * a - x * c, x * b - y * a
+        if i or j or k:
+            break
+    else:
+        return None
+    for d, e, f, u in rows:
+        if det := i * d + j * e + k * f:
+            return (
+                v * (b * f - c * e) + w * (z * e - y * f) + u * i,
+                v * (c * d - a * f) + w * (x * f - z * d) + u * j,
+                v * (a * e - b * d) + w * (y * d - x * e) + u * k,
+            ), det
     return None
 
 
-def _solve_rational_coeffs_triple(a_col: Sequence[int], b_col: Sequence[int], c_col: Sequence[int], target: Sequence[int], *, coeff_bound: int = 100) -> tuple[Fraction, Fraction, Fraction] | None:
-    """
-    Solve for (a,b,c) over Q such that a*a_col + b*b_col + c*c_col == target.
-    Uses 3x3 determinants from first independent rows; verifies full match.
-    """
-    n = len(target)
-    if n < 3:
+def _linear_matches(columns, starts, length, coeffs, denominator=1):
+    rows = _aligned_rows(columns, starts, length)
+    if len(coeffs) == 2:
+        a, b = coeffs
+        return all(a * x + b * y == denominator * q for x, y, q in rows)
+    a, b, c = coeffs
+    return all(a * x + b * y + c * z == denominator * q for x, y, z, q in rows)
+
+
+def _bounded_rational_coeffs(pivots, coeff_bound=100):
+    if pivots is None:
         return None
-    rows = list(zip(a_col, b_col, c_col, target))
-    for i in range(n - 2):
-        a1, b1, c1, y1 = rows[i]
-        a2, b2, c2, y2 = rows[i + 1]
-        a3, b3, c3, y3 = rows[i + 2]
-        # determinant
-        det = (
-            a1 * (b2 * c3 - b3 * c2)
-            - b1 * (a2 * c3 - a3 * c2)
-            + c1 * (a2 * b3 - a3 * b2)
-        )
-        if det == 0:
-            continue
-        det_a = (
-            y1 * (b2 * c3 - b3 * c2)
-            - b1 * (y2 * c3 - y3 * c2)
-            + c1 * (y2 * b3 - y3 * b2)
-        )
-        det_b = (
-            a1 * (y2 * c3 - y3 * c2)
-            - y1 * (a2 * c3 - a3 * c2)
-            + c1 * (a2 * y3 - a3 * y2)
-        )
-        det_c = (
-            a1 * (b2 * y3 - b3 * y2)
-            - b1 * (a2 * y3 - a3 * y2)
-            + y1 * (a2 * b3 - a3 * b2)
-        )
-        a = Fraction(det_a, det)
-        b = Fraction(det_b, det)
-        c = Fraction(det_c, det)
-        if any(abs(x.numerator) > coeff_bound or x.denominator > coeff_bound for x in (a, b, c)):
-            continue
-        if all(Fraction(y) == a * Fraction(x1) + b * Fraction(x2) + c * Fraction(x3) for x1, x2, x3, y in rows):
-            return a, b, c
+    numerators, denominator = pivots
+    coeffs = tuple(Fraction(n, denominator) for n in numerators)
+    if all(abs(c.numerator) <= coeff_bound and c.denominator <= coeff_bound for c in coeffs):
+        return coeffs
     return None
+
+
+def _check_limit(*limits):
+    return min((limit for limit in limits if limit is not None), default=None)
+
+
+def _pause_check_limit(cursor, position, checks):
+    cursor.position = position
+    cursor.checks = checks
+    cursor.paused = cursor.check_limited = True
+
+
+def _check_step(cursor, position, deadline, time_fn, checks, check_limit):
+    if cursor.step(position, deadline, time_fn, checks):
+        return True
+    if check_limit is not None and checks >= check_limit:
+        _pause_check_limit(cursor, position, checks)
+        return True
+    return False
 
 
 def search_two_sequence_combinations(
@@ -1165,7 +1157,6 @@ def search_two_sequence_combinations(
 
     coeff_list = list(coeffs)
     coeff_len = len(coeff_list)
-    coeff_set = set(coeff_list)
     coeff_index: dict[int, int] = {}
     for i, c in enumerate(coeff_list):
         # Keep the first occurrence if duplicates are present.
@@ -1180,6 +1171,7 @@ def search_two_sequence_combinations(
     results = cursor.matches
     seen = cursor.seen
     checks = cursor.checks
+    check_limit = _check_limit(max_checks, max_combinations)
     t_start = time_fn()
     deadline = t_start + max_time_s if max_time_s is not None else None
 
@@ -1213,35 +1205,67 @@ def search_two_sequence_combinations(
                             # Avoid symmetric duplicates for self-pairs (same underlying sequence).
                             if (t1.name, s1) > (t2.name, s2):
                                 continue
-                        if cursor.step((pair_index, j, k, l, p), deadline, time_fn, checks):
+                        position = (pair_index, j, k, l, p)
+                        if cursor.step(position, deadline, time_fn, checks):
                             return _sorted_and_trim(results, limit)
                         span = _aligned_span(
-                            len(query.terms),
-                            (len(seq1), len(seq2)),
-                            (s1, s2),
-                            min_match_length=query.min_match_length,
+                            qlen, (len(seq1), len(seq2)), (s1, s2), min_match_length=query.min_match_length,
                         )
                         if span is None:
                             continue
                         q_start, match_len = span
-                        s1_start = q_start + s1
-                        s2_start = q_start + s2
+                        s1_start, s2_start = q_start + s1, q_start + s2
+                        columns = seq1, seq2, q
+                        starts = s1_start, s2_start, q_start
+                        pivots = _linear_pivots(_aligned_rows(columns, starts, match_len), 2)
                         if use_rational:
-                            q_slice = query.terms[q_start : q_start + match_len]
-                            slice1 = seq1[s1_start : s1_start + match_len]
-                            slice2 = seq2[s2_start : s2_start + match_len]
-                            sol = _solve_rational_coeffs(slice1, slice2, q_slice)
-                            if sol is None:
-                                continue
-                            a, b = sol
-                            if _rational_solution_is_pathological((a, b), (slice1, slice2), q_slice):
-                                continue
+                            if check_limit is not None and checks >= check_limit:
+                                _pause_check_limit(cursor, position, checks)
+                                return _sorted_and_trim(results, limit)
                             checks += 1
-                            if max_checks is not None and checks > max_checks:
+                            sol = _bounded_rational_coeffs(pivots)
+                            if sol is None or not _linear_matches(columns, starts, match_len, *pivots):
+                                continue
+                            if _rational_solution_is_pathological(
+                                sol,
+                                (seq1[s1_start : s1_start + match_len], seq2[s2_start : s2_start + match_len]),
+                                q[q_start : q_start + match_len],
+                            ):
+                                continue
+                            coeff_iter = (sol,)
+                        elif pivots is not None:
+                            numerators, det = pivots
+                            a, b = (n // det for n in numerators)
+                            found = (
+                                (a or b) and a in coeff_index and b in coeff_index
+                                and all(n % det == 0 for n in numerators)
+                                and _linear_matches(columns, starts, match_len, (a, b))
+                            )
+                            # Preserve the legacy virtual coefficient trial order without iterating misses.
+                            stop = coeff_index[a] * coeff_len + coeff_index[b] + 1 if found else pair_space
+                            done = cursor.resume[len(position)] if cursor.resume[:-1] == position else 0
+                            if check_limit is not None and checks + stop - done > check_limit:
+                                advance = max(0, check_limit - checks)
+                                _pause_check_limit(cursor, (*position, done + advance), checks + advance)
                                 return _sorted_and_trim(results, limit)
-                            if max_combinations is not None and checks > max_combinations:
-                                return _sorted_and_trim(results, limit)
+                            checks += stop - done
+                            if not found:
+                                continue
+                            coeff_iter = ((a, b),)
+                        else:
+                            coeff_iter = None
 
+                        if coeff_iter is None:
+                            coefficient_steps = cursor.seek(product(coeff_list, repeat=2), position)
+                        else:
+                            coefficient_steps = ((None, values) for values in coeff_iter)
+                        for coefficient_index, (a, b) in coefficient_steps:
+                            if coefficient_index is not None:
+                                if _check_step(cursor, (*position, coefficient_index), deadline, time_fn, checks, check_limit):
+                                    return _sorted_and_trim(results, limit)
+                                checks += 1
+                                if (a == 0 and b == 0) or not _linear_matches(columns, starts, match_len, (a, b)):
+                                    continue
                             key = (rec1.id, rec2.id, t1.name, t2.name, a, b, s1, s2)
                             if key in seen:
                                 continue
@@ -1252,8 +1276,11 @@ def search_two_sequence_combinations(
                                 shifts=(s1, s2),
                                 transform_names=(t1.name, t2.name),
                                 transform_weights=(t1.weight, t2.weight),
-                                aligned_terms=(slice1, slice2),
-                                target_terms=q_slice,
+                                aligned_terms=(
+                                    seq1[s1_start : s1_start + match_len],
+                                    seq2[s2_start : s2_start + match_len],
+                                ),
+                                target_terms=q[q_start : q_start + match_len],
                                 length=match_len,
                                 query_length=qlen,
                                 query_start=q_start,
@@ -1261,214 +1288,12 @@ def search_two_sequence_combinations(
                                 min_score=min_score,
                                 max_complexity=max_complexity,
                             )
-                            if m is None:
-                                continue
-                            results.append(m)
-                            if on_match is not None:
-                                on_match(m)
-                            continue
-                        else:
-                            # Fast path: solve for (a,b) from two rows when the columns are linearly independent.
-                            # Fall back to brute force only in degenerate cases (det==0 for all row pairs).
-                            sol_int: tuple[int, int] | None = None
-                            det_found = False
-                            for i in range(match_len - 1):
-                                a1 = seq1[s1_start + i]
-                                b1 = seq2[s2_start + i]
-                                y1 = query.terms[q_start + i]
-                                a2 = seq1[s1_start + i + 1]
-                                b2 = seq2[s2_start + i + 1]
-                                y2 = query.terms[q_start + i + 1]
-                                det = a1 * b2 - a2 * b1
-                                if det == 0:
-                                    continue
-                                det_found = True
-                                num_a = y1 * b2 - y2 * b1
-                                num_b = a1 * y2 - a2 * y1
-                                if (num_a % det) != 0 or (num_b % det) != 0:
-                                    sol_int = None
-                                else:
-                                    sol_int = (num_a // det, num_b // det)
-                                break
-
-                            if det_found:
-                                # Simulate brute-force check accounting so `max_checks` / `max_combinations`
-                                # still behave deterministically w.r.t. coefficient ordering.
-                                if pair_space <= 0:
-                                    continue
-
-                                # No integer solution (unique solution is non-integer) -> no match for any coeff pair.
-                                if sol_int is None:
-                                    if max_checks is not None and (checks + pair_space) > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    checks += pair_space
-                                    continue
-
-                                a, b = sol_int
-                                if a == 0 and b == 0:
-                                    if max_checks is not None and (checks + pair_space) > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    checks += pair_space
-                                    continue
-                                if a not in coeff_set or b not in coeff_set:
-                                    if max_checks is not None and (checks + pair_space) > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    checks += pair_space
-                                    continue
-
-                                idx_a = coeff_index.get(int(a))
-                                idx_b = coeff_index.get(int(b))
-                                if idx_a is None or idx_b is None or coeff_len <= 0:
-                                    if max_checks is not None and (checks + pair_space) > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    checks += pair_space
-                                    continue
-
-                                pos = idx_a * coeff_len + idx_b + 1  # 1-based position in nested loops
-                                if max_checks is not None and (checks + pos) > max_checks:
-                                    return _sorted_and_trim(results, limit)
-                                if max_combinations is not None and (checks + pos) > max_combinations:
-                                    return _sorted_and_trim(results, limit)
-
-                                q0 = query.terms[q_start]
-                                if a * seq1[s1_start] + b * seq2[s2_start] != q0:
-                                    # Would have exhausted all coefficient pairs without a hit.
-                                    if max_checks is not None and (checks + pair_space) > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    checks += pair_space
-                                    continue
-                                if match_len > 1:
-                                    q1 = query.terms[q_start + 1]
-                                    if a * seq1[s1_start + 1] + b * seq2[s2_start + 1] != q1:
-                                        if max_checks is not None and (checks + pair_space) > max_checks:
-                                            return _sorted_and_trim(results, limit)
-                                        if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                            return _sorted_and_trim(results, limit)
-                                        checks += pair_space
-                                        continue
-                                if match_len > 2:
-                                    q_last = query.terms[q_start + match_len - 1]
-                                    if a * seq1[s1_start + match_len - 1] + b * seq2[s2_start + match_len - 1] != q_last:
-                                        if max_checks is not None and (checks + pair_space) > max_checks:
-                                            return _sorted_and_trim(results, limit)
-                                        if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                            return _sorted_and_trim(results, limit)
-                                        checks += pair_space
-                                        continue
-
-                                ok = True
-                                for j in range(match_len):
-                                    if a * seq1[s1_start + j] + b * seq2[s2_start + j] != query.terms[q_start + j]:
-                                        ok = False
-                                        break
-                                if not ok:
-                                    if max_checks is not None and (checks + pair_space) > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and (checks + pair_space) > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    checks += pair_space
-                                    continue
-
-                                # Count checks up to the matching coefficient pair.
-                                checks += pos
-
-                                key = (rec1.id, rec2.id, t1.name, t2.name, a, b, s1, s2)
-                                if key in seen:
-                                    continue
-                                seen.add(key)
-                                m = _build_linear_match(
-                                    (rec1, rec2),
-                                    coeffs=(a, b),
-                                    shifts=(s1, s2),
-                                    transform_names=(t1.name, t2.name),
-                                    transform_weights=(t1.weight, t2.weight),
-                                    aligned_terms=(
-                                        seq1[s1_start : s1_start + match_len],
-                                        seq2[s2_start : s2_start + match_len],
-                                    ),
-                                    target_terms=query.terms[q_start : q_start + match_len],
-                                    length=match_len,
-                                    query_length=qlen,
-                                    query_start=q_start,
-                                    snippet_len=snippet_len,
-                                    min_score=min_score,
-                                    max_complexity=max_complexity,
-                                )
-                                if m is None:
-                                    continue
+                            if m is not None:
                                 results.append(m)
                                 if on_match is not None:
                                     on_match(m)
-                                continue
 
-                            # Degenerate case (det==0 for all row pairs): brute force.
-                            for a in coeff_list:
-                                for b in coeff_list:
-                                    checks += 1
-                                    if max_checks is not None and checks > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and checks > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    if a == 0 and b == 0:
-                                        continue
-                                    q0 = query.terms[q_start]
-                                    if a * seq1[s1_start] + b * seq2[s2_start] != q0:
-                                        continue
-                                    if match_len > 1:
-                                        q1 = query.terms[q_start + 1]
-                                        if a * seq1[s1_start + 1] + b * seq2[s2_start + 1] != q1:
-                                            continue
-                                    if match_len > 2:
-                                        q_last = query.terms[q_start + match_len - 1]
-                                        if a * seq1[s1_start + match_len - 1] + b * seq2[s2_start + match_len - 1] != q_last:
-                                            continue
-
-                                    ok = True
-                                    for j in range(match_len):
-                                        if a * seq1[s1_start + j] + b * seq2[s2_start + j] != query.terms[q_start + j]:
-                                            ok = False
-                                            break
-                                    if not ok:
-                                        continue
-
-                                    key = (rec1.id, rec2.id, t1.name, t2.name, a, b, s1, s2)
-                                    if key in seen:
-                                        continue
-                                    seen.add(key)
-                                    m = _build_linear_match(
-                                        (rec1, rec2),
-                                        coeffs=(a, b),
-                                        shifts=(s1, s2),
-                                        transform_names=(t1.name, t2.name),
-                                        transform_weights=(t1.weight, t2.weight),
-                                        aligned_terms=(
-                                            seq1[s1_start : s1_start + match_len],
-                                            seq2[s2_start : s2_start + match_len],
-                                        ),
-                                        target_terms=query.terms[q_start : q_start + match_len],
-                                        length=match_len,
-                                        query_length=qlen,
-                                        query_start=q_start,
-                                        snippet_len=snippet_len,
-                                        min_score=min_score,
-                                        max_complexity=max_complexity,
-                                    )
-                                    if m is None:
-                                        continue
-                                    results.append(m)
-                                    if on_match is not None:
-                                        on_match(m)
-
+    cursor.checks = checks
     return _sorted_and_trim(results, limit)
 
 
@@ -1485,91 +1310,26 @@ def _apply_pointwise_op(op: str, a: int, b: int) -> int:
     return 0
 
 
-def _cauchy_convolution(seq1: Sequence[int], seq2: Sequence[int], length: int) -> list[int]:
-    """Cauchy convolution c_n = sum_{k=0..n} a_k b_{n-k} for n=0..length-1."""
-    out: list[int] = []
-    L1, L2 = len(seq1), len(seq2)
-    for n in range(length):
-        s = 0
-        for k in range(n + 1):
-            if k < L1 and n - k < L2:
-                s += seq1[k] * seq2[n - k]
-        out.append(s)
-    return out
-
-
-def _dirichlet_convolution(seq1: Sequence[int], seq2: Sequence[int], length: int) -> list[int]:
-    """Dirichlet convolution on 1-based indices: c(n) = sum_{d|n} a(d) b(n/d).
-
-    seq[i] is interpreted as a(i+1). Returned list has length `length`, representing c(1)..c(length).
-    """
-    out: list[int] = []
-    L1, L2 = len(seq1), len(seq2)
-    for n in range(1, length + 1):
-        s = 0
-        for d in range(1, n + 1):
-            if n % d != 0:
-                continue
-            i = d - 1
-            j = n // d - 1
-            if i < L1 and j < L2:
-                s += seq1[i] * seq2[j]
-        out.append(s)
-    return out
-
-
 def _cauchy_convolution_matches(seq1: Sequence[int], seq2: Sequence[int], target: Sequence[int]) -> bool:
-    """Return True iff Cauchy convolution of seq1 and seq2 equals target."""
-    L1, L2 = len(seq1), len(seq2)
-    if L1 == 0 or L2 == 0:
-        return all(int(t) == 0 for t in target)
-
-    for n, want in enumerate(target):
-        # Only k in [0..n] contribute, plus bounds from seq lengths.
-        # We intersect:
-        #   0 <= k <= L1-1
-        #   0 <= n-k <= L2-1  ->  n-(L2-1) <= k <= n
-        kmin = max(0, n - (L2 - 1))
-        kmax = min(n, L1 - 1)
-        if kmax < kmin:
-            if want != 0:
-                return False
-            continue
-        s = 0
-        for k in range(kmin, kmax + 1):
-            s += seq1[k] * seq2[n - k]
-        if s != want:
-            return False
-    return True
+    """Verify a Cauchy prefix without treating unknown terms as zeros."""
+    if min(len(seq1), len(seq2)) < len(target):
+        return False
+    return all(sum(seq1[k] * seq2[n - k] for k in range(n + 1)) == want for n, want in enumerate(target))
 
 
 def _dirichlet_convolution_matches(seq1: Sequence[int], seq2: Sequence[int], target: Sequence[int]) -> bool:
-    """Return True iff Dirichlet convolution of seq1 and seq2 equals target."""
-    L1, L2 = len(seq1), len(seq2)
-    if L1 == 0 or L2 == 0:
-        return all(int(t) == 0 for t in target)
-
+    """Verify a 1-indexed Dirichlet prefix without treating unknown terms as zeros."""
+    if min(len(seq1), len(seq2)) < len(target):
+        return False
     for n, want in enumerate(target, start=1):
-        s = 0
-        r = math.isqrt(n)
-        for d in range(1, r + 1):
-            if n % d != 0:
-                continue
-            e = n // d
-
-            # term for divisor d: A(d)*B(e)
-            i = d - 1
-            j = e - 1
-            if i < L1 and j < L2:
-                s += seq1[i] * seq2[j]
-
-            if e != d:
-                # corresponding divisor e: A(e)*B(d)
-                i2 = e - 1
-                j2 = d - 1
-                if i2 < L1 and j2 < L2:
-                    s += seq1[i2] * seq2[j2]
-        if s != want:
+        total = 0
+        for d in range(1, math.isqrt(n) + 1):
+            if n % d == 0:
+                e = n // d
+                total += seq1[d - 1] * seq2[e - 1]
+                if e != d:
+                    total += seq1[e - 1] * seq2[d - 1]
+        if total != want:
             return False
     return True
 
@@ -1637,7 +1397,8 @@ def search_pointwise_two_sequence_combinations(
                             key2 = (t2.weight, t2.name, s2)
                             if key1 > key2:
                                 continue
-                        if cursor.step((pair_index, j, k, l, p), deadline, time_fn, checks):
+                        position = (pair_index, j, k, l, p)
+                        if cursor.step(position, deadline, time_fn, checks):
                             return _sorted_and_trim(results, limit)
                         span = _aligned_span(
                             len(query.terms),
@@ -1650,14 +1411,14 @@ def search_pointwise_two_sequence_combinations(
                         q_start, match_len = span
                         s1_start = q_start + s1
                         s2_start = q_start + s2
-                        for op in ops:
+                        for op_index, op in cursor.seek(ops, position):
                             # Trivial identities: gcd(a,a)=a and lcm(a,a)=a.
                             # Prefer exact matches for those.
-                            if same_rec and op in {"gcd", "lcm"}:
+                            if same_rec and t1.name == t2.name and s1 == s2 and op in {"gcd", "lcm"}:
                                 continue
-                            checks += 1
-                            if max_checks is not None and checks > max_checks:
+                            if _check_step(cursor, (*position, op_index), deadline, time_fn, checks, max_checks):
                                 return _sorted_and_trim(results, limit)
+                            checks += 1
                             if (
                                 match_len
                                 and _apply_pointwise_op(op, seq1[s1_start], seq2[s2_start]) != query.terms[q_start]
@@ -1678,10 +1439,10 @@ def search_pointwise_two_sequence_combinations(
                             ):
                                 continue
                             ok = True
-                            for j in range(match_len):
+                            for term_index in range(match_len):
                                 if (
-                                    _apply_pointwise_op(op, seq1[s1_start + j], seq2[s2_start + j])
-                                    != query.terms[q_start + j]
+                                    _apply_pointwise_op(op, seq1[s1_start + term_index], seq2[s2_start + term_index])
+                                    != query.terms[q_start + term_index]
                                 ):
                                     ok = False
                                     break
@@ -1764,12 +1525,14 @@ def search_pointwise_two_sequence_combinations(
                                     component_terms=comp_terms_c,
                                     combined_terms=combined_terms,
                                     evidence=exact_evidence(qlen, match_len, query_start=q_start),
+                                    operator=op,
                                 )
                             )
                             )
                             if on_match is not None:
                                 on_match(m)
 
+    cursor.checks = checks
     return _sorted_and_trim(results, limit)
 
 
@@ -1827,7 +1590,8 @@ def search_pointwise_two_sequence_combinations_expanded(
 
     t_start = time_fn()
     if max_time_s is not None and max_time_s <= 0:
-        return []
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit, dedupe_family=dedupe_family)
     deadline_s = (t_start + float(max_time_s)) if max_time_s is not None else None
 
     prefix_len = 5
@@ -1922,14 +1686,16 @@ def search_pointwise_two_sequence_combinations_expanded(
                     needed_vals.append(qv // av)
                 if ambiguous:
                     continue
-                needed_key = ",".join(str(v) for v in needed_vals)
+                needed_key = ",".join(format_decimal(v) for v in needed_vals)
 
                 # Fetch rec1 lazily only once we have a plausible prefix hit.
                 if rec1 is None:
                     rec1 = fetcher.get(id1)
-                    if not rec1 or len(rec1.terms) < (qlen + s1):
-                        bad_rec1 = True
-                        break
+                if not rec1:
+                    bad_rec1 = True
+                    break
+                if len(rec1.terms) < qlen + s1:
+                    continue
 
                 for k, s2 in cursor.seek(shifts, (i, j)):
                     if cursor.step((i, j, k), deadline_s, time_fn):
@@ -1960,8 +1726,8 @@ def search_pointwise_two_sequence_combinations_expanded(
                             if qlen > 2 and (rec1.terms[s1 + qlen - 1] * rec2.terms[s2 + qlen - 1] != q[-1]):
                                 continue
                         ok = True
-                        for j in range(qlen):
-                            if rec1.terms[s1 + j] * rec2.terms[s2 + j] != q[j]:
+                        for term_index in range(qlen):
+                            if rec1.terms[s1 + term_index] * rec2.terms[s2 + term_index] != q[term_index]:
                                 ok = False
                                 break
                         if not ok:
@@ -2020,6 +1786,7 @@ def search_pointwise_two_sequence_combinations_expanded(
                                 component_terms=comp_terms_c,
                                 combined_terms=combined_terms,
                                 evidence=exact_evidence(qlen, qlen),
+                                operator="mul",
                             ))
                         )
                         if on_match is not None:
@@ -2030,6 +1797,44 @@ def search_pointwise_two_sequence_combinations_expanded(
         return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
     finally:
         fetcher.close()
+
+
+def _build_convolution_match(query, rec1, rec2, seq1, seq2, t1, t2, op, snippet_len, min_score, max_complexity):
+    qlen = len(query.terms)
+    coeffs = (1, 1)
+    shifts = (0, 0)
+    t_weights = (t1.weight, t2.weight)
+    if max_complexity is not None and _combo_complexity(coeffs, shifts, t_weights=t_weights) > max_complexity:
+        return None
+    score = _combo_score(qlen, coeffs, shifts, t_weights=t_weights, pop_bonus=_popularity_bonus((rec1, rec2)))
+    if min_score is not None and score < min_score:
+        return None
+    if snippet_len is None:
+        snippet_len = qlen
+    snip = min(snippet_len, qlen)
+    ids, names, coeffs, shifts, tnames, component_terms = _canonicalize_components(
+        ids=(rec1.id, rec2.id),
+        names=(rec1.name, rec2.name),
+        coeffs=coeffs,
+        shifts=shifts,
+        t_names=(t1.name, t2.name),
+        component_terms=(seq1[:snip], seq2[:snip]),
+    )
+    return CombinationMatch(
+        ids=ids,
+        names=names,
+        coeffs=coeffs,
+        shifts=shifts,
+        length=qlen,
+        score=score,
+        expression=_format_convolution_expr(op, ids, tnames),
+        latex_expression=_format_convolution_latex(op, ids, tnames),
+        component_transforms=tnames,
+        component_terms=component_terms,
+        combined_terms=query.terms[:snip],
+        evidence=exact_evidence(qlen, qlen),
+        operator=op,
+    )
 
 
 def search_convolution_two_sequence_combinations(
@@ -2099,11 +1904,9 @@ def search_convolution_two_sequence_combinations(
                         continue
                 seq2 = transformed.get(rec2, t2)
                 for l, op in cursor.seek(ops, (i, j, k)):
-                    if cursor.step((i, j, k, l), deadline, time_fn, checks):
+                    if _check_step(cursor, (i, j, k, l), deadline, time_fn, checks, max_checks):
                         return _sorted_and_trim(results, limit)
                     checks += 1
-                    if max_checks is not None and checks > max_checks:
-                        return _sorted_and_trim(results, limit)
                     if op == "cauchy":
                         ok = _cauchy_convolution_matches(seq1, seq2, q)
                     else:
@@ -2114,55 +1917,16 @@ def search_convolution_two_sequence_combinations(
                     if key in seen:
                         continue
                     seen.add(key)
-                    pop_bonus = _popularity_bonus((rec1, rec2))
-                    t_weights = (t1.weight, t2.weight)
-                    coeffs = (1, 1)
-                    shifts = (0, 0)
-                    comp_val = _combo_complexity(coeffs, shifts, t_weights=t_weights)
-                    if max_complexity is not None and comp_val > max_complexity:
+                    m = _build_convolution_match(
+                        query, rec1, rec2, seq1, seq2, t1, t2, op, snippet_len, min_score, max_complexity,
+                    )
+                    if m is None:
                         continue
-                    score = _combo_score(qlen, coeffs, shifts, t_weights=t_weights, pop_bonus=pop_bonus)
-                    if min_score is not None and score < min_score:
-                        continue
-                    if snippet_len is None:
-                        comp_terms = None
-                        combined_terms = None
-                    else:
-                        snip = min(snippet_len, qlen)
-                        comp_terms = (seq1[:snip], seq2[:snip])
-                        combined_terms = q[:snip]
-
-                    ids_c, names_c, coeffs_c, shifts_c, tnames_c, comp_terms_c = _canonicalize_components(
-                        ids=(rec1.id, rec2.id),
-                        names=(rec1.name, rec2.name),
-                        coeffs=coeffs,
-                        shifts=shifts,
-                        t_names=(t1.name, t2.name),
-                        component_terms=comp_terms,
-                    )
-                    expr = _format_convolution_expr(op, ids_c, tnames_c)
-                    latex = _format_convolution_latex(op, ids_c, tnames_c)
-
-                    results.append(
-                        (m := CombinationMatch(
-                            ids=ids_c,
-                            names=names_c,
-                            coeffs=coeffs_c,
-                            shifts=shifts_c,
-                            length=qlen,
-                            score=score,
-                            expression=expr,
-                            latex_expression=latex,
-                            component_transforms=tnames_c,
-                            component_terms=comp_terms_c,
-                            combined_terms=combined_terms,
-                            evidence=exact_evidence(qlen, qlen),
-                        )
-                    )
-                    )
+                    results.append(m)
                     if on_match is not None:
                         on_match(m)
 
+    cursor.checks = checks
     return _sorted_and_trim(results, limit)
 
 
@@ -2212,6 +1976,7 @@ def search_three_sequence_combinations(
     results = cursor.matches
     seen = cursor.seen
     checks = cursor.checks
+    check_limit = _check_limit(max_checks, max_combinations)
     t_start = time_fn()
     deadline = t_start + max_time_s if max_time_s is not None else None
 
@@ -2235,14 +2000,15 @@ def search_three_sequence_combinations(
     # - shift=0 only,
     # - component transform=id only,
     # - uses a short prefix key (up to 5 terms),
-    # - still verifies the full aligned prefix length (match_len).
+    # - verifies every available aligned term; short components contribute
+    #   explicitly partial evidence and do not stop the general search.
     #
     # A fixed probe count keeps the fast/general split stable across time slices.
     # The general pass still covers identities omitted by the fast pass.
-    fast_probes = cursor.work
+    fast_probes = cursor.work - int(len(cursor.resume) == 7 and cursor.resume[0] == 0)
     fast_probe_limit = 32_768
     id_t = next((t for t in transforms if t.name == "id"), None)
-    if cursor.resume[:1] != (1,) and id_t is not None and qlen >= query.min_match_length and qlen >= 3:
+    if cursor.resume[:1] != (1,) and not use_rational and id_t is not None and qlen >= 3:
         prefix_len = min(5, qlen)
         if prefix_len >= 3:
             q_prefix = tuple(int(q[i]) for i in range(prefix_len))
@@ -2250,9 +2016,10 @@ def search_three_sequence_combinations(
             prefixes: list[tuple[int, ...] | None] = [None] * len(records)
             eligible: list[int] = []
             for idx, rec in enumerate(records):
-                if len(rec.terms) < prefix_len:
+                seq = transformed.get(rec, id_t)
+                if len(seq) < prefix_len:
                     continue
-                pref = tuple(int(rec.terms[i]) for i in range(prefix_len))
+                pref = tuple(seq[:prefix_len])
                 prefixes[idx] = pref
                 by_prefix.setdefault(pref, []).append(idx)
                 eligible.append(idx)
@@ -2274,7 +2041,7 @@ def search_three_sequence_combinations(
                     if pref1 is None:
                         continue
                     rec1 = records[idx1]
-                    s1 = rec1.terms
+                    s1 = transformed.get(rec1, id_t)
                     for pos_j, idx2 in cursor.seek(eligible[pos_i + 1 :], (0, pos_i)):
                         if fast_probes >= fast_probe_limit:
                             break
@@ -2282,7 +2049,7 @@ def search_three_sequence_combinations(
                         if pref2 is None:
                             continue
                         rec2 = records[idx2]
-                        s2 = rec2.terms
+                        s2 = transformed.get(rec2, id_t)
 
                         for pos_a, a in cursor.seek(fast_coeffs, (0, pos_i, pos_j)):
                             if fast_probes >= fast_probe_limit:
@@ -2299,11 +2066,13 @@ def search_three_sequence_combinations(
                                 for pos_c, c in cursor.seek(fast_coeff_nonzero, (0, pos_i, pos_j, pos_a, pos_b)):
                                     if fast_probes >= fast_probe_limit:
                                         break
-                                    cursor.work = fast_probes
-                                    if cursor.step((0, pos_i, pos_j, pos_a, pos_b, pos_c), deadline, time_fn, checks):
+                                    probe_position = (0, pos_i, pos_j, pos_a, pos_b, pos_c)
+                                    if cursor.step(probe_position, deadline, time_fn, checks):
                                         return _sorted_and_trim(results, limit)
                                     fast_probes += 1
-                                    comp_val = _combo_complexity((a, b, c), (0, 0, 0), t_weights=(0.0, 0.0, 0.0))
+                                    cursor.work = fast_probes
+                                    weights = (id_t.weight,) * 3
+                                    comp_val = _combo_complexity((a, b, c), (0, 0, 0), t_weights=weights)
                                     if max_complexity is not None and comp_val > max_complexity:
                                         continue
 
@@ -2320,35 +2089,21 @@ def search_three_sequence_combinations(
                                     if not idxs3:
                                         continue
 
-                                    for idx3 in idxs3:
+                                    for pos_3, idx3 in cursor.seek(idxs3, probe_position):
                                         # Enforce idx1<idx2<idx3 to avoid generating
                                         # the same triple multiple ways.
                                         if idx3 <= idx2:
                                             continue
 
+                                        if _check_step(cursor, (*probe_position, pos_3), deadline, time_fn, checks, check_limit):
+                                            return _sorted_and_trim(results, limit)
                                         checks += 1
-                                        if max_checks is not None and checks > max_checks:
-                                            return _sorted_and_trim(results, limit)
-                                        if max_combinations is not None and checks > max_combinations:
-                                            return _sorted_and_trim(results, limit)
 
                                         rec3 = records[idx3]
-                                        s3 = rec3.terms
+                                        s3 = transformed.get(rec3, id_t)
                                         match_len = min(qlen, len(s1), len(s2), len(s3))
-                                        if match_len < query.min_match_length:
-                                            continue
-
-                                        # Quick guards before full verification.
-                                        if a * s1[0] + b * s2[0] + c * s3[0] != q[0]:
-                                            continue
-                                        if match_len > 1 and (a * s1[1] + b * s2[1] + c * s3[1] != q[1]):
-                                            continue
-                                        if match_len > 2 and (
-                                            a * s1[match_len - 1] + b * s2[match_len - 1] + c * s3[match_len - 1] != q[match_len - 1]
-                                        ):
-                                            continue
-                                        if not all(
-                                            (a * x + b * y + c * z) == qv for x, y, z, qv in zip(s1[:match_len], s2[:match_len], s3[:match_len], q[:match_len])
+                                        if match_len < query.min_match_length or not _linear_matches(
+                                            (s1, s2, s3, q), (0, 0, 0, 0), match_len, (a, b, c),
                                         ):
                                             continue
 
@@ -2362,7 +2117,7 @@ def search_three_sequence_combinations(
                                             coeffs=(a, b, c),
                                             shifts=(0, 0, 0),
                                             transform_names=("id", "id", "id"),
-                                            transform_weights=(0.0, 0.0, 0.0),
+                                            transform_weights=weights,
                                             aligned_terms=(s1, s2, s3),
                                             target_terms=q,
                                             length=match_len,
@@ -2376,8 +2131,6 @@ def search_three_sequence_combinations(
                                         results.append(m)
                                         if on_match is not None:
                                             on_match(m)
-                                        if limit and len(results) >= limit:
-                                            return _sorted_and_trim(results, limit)
 
     record_triples = (
         combinations_with_replacement(records, 3) if allow_self_reference else combinations(records, 3)
@@ -2405,178 +2158,58 @@ def search_three_sequence_combinations(
                                     # Same component repeated three times only
                                     # yields merged-coefficient variants.
                                     continue
-                                if cursor.step((1, trio_index, j, k, l, m2, n, p), deadline, time_fn, checks):
+                                position = (1, trio_index, j, k, l, m2, n, p)
+                                if cursor.step(position, deadline, time_fn, checks):
                                     return _sorted_and_trim(results, limit)
                                 span = _aligned_span(
-                                    len(query.terms),
-                                    (len(seq1), len(seq2), len(seq3)),
-                                    (s1, s2, s3),
+                                    qlen, (len(seq1), len(seq2), len(seq3)), (s1, s2, s3),
                                     min_match_length=query.min_match_length,
                                 )
                                 if span is None:
                                     continue
                                 q_start, match_len = span
-                                s1_start = q_start + s1
-                                s2_start = q_start + s2
-                                s3_start = q_start + s3
-                                if use_rational:
-                                    q_slice = query.terms[q_start : q_start + match_len]
-                                    slice1 = seq1[s1_start : s1_start + match_len]
-                                    slice2 = seq2[s2_start : s2_start + match_len]
-                                    slice3 = seq3[s3_start : s3_start + match_len]
-                                    sol3 = _solve_rational_coeffs_triple(slice1, slice2, slice3, q_slice)
-                                    if sol3 is not None and _rational_solution_is_pathological(
-                                        sol3, (slice1, slice2, slice3), q_slice
-                                    ):
-                                        sol3 = None
-                                    coeff_triples = [sol3] if sol3 else []
-                                    # Keep the legacy scoring/emit path below.
-                                    triple_iter = coeff_triples
-                                else:
-                                    # Fast path: solve for (a,b,c) from 3 rows when independent; brute force only when degenerate.
-                                    sol_int: tuple[int, int, int] | None = None
-                                    det_found = False
-                                    for i in range(match_len - 2):
-                                        a1 = seq1[s1_start + i]
-                                        b1 = seq2[s2_start + i]
-                                        c1 = seq3[s3_start + i]
-                                        y1 = query.terms[q_start + i]
-
-                                        a2 = seq1[s1_start + i + 1]
-                                        b2 = seq2[s2_start + i + 1]
-                                        c2 = seq3[s3_start + i + 1]
-                                        y2 = query.terms[q_start + i + 1]
-
-                                        a3 = seq1[s1_start + i + 2]
-                                        b3 = seq2[s2_start + i + 2]
-                                        c3 = seq3[s3_start + i + 2]
-                                        y3 = query.terms[q_start + i + 2]
-
-                                        det = (
-                                            a1 * (b2 * c3 - b3 * c2)
-                                            - b1 * (a2 * c3 - a3 * c2)
-                                            + c1 * (a2 * b3 - a3 * b2)
-                                        )
-                                        if det == 0:
-                                            continue
-                                        det_found = True
-                                        det_a = (
-                                            y1 * (b2 * c3 - b3 * c2)
-                                            - b1 * (y2 * c3 - y3 * c2)
-                                            + c1 * (y2 * b3 - y3 * b2)
-                                        )
-                                        det_b = (
-                                            a1 * (y2 * c3 - y3 * c2)
-                                            - y1 * (a2 * c3 - a3 * c2)
-                                            + c1 * (a2 * y3 - a3 * y2)
-                                        )
-                                        det_c = (
-                                            a1 * (b2 * y3 - b3 * y2)
-                                            - b1 * (a2 * y3 - a3 * y2)
-                                            + y1 * (a2 * b3 - a3 * b2)
-                                        )
-                                        if (det_a % det) != 0 or (det_b % det) != 0 or (det_c % det) != 0:
-                                            sol_int = None
-                                        else:
-                                            sol_int = (det_a // det, det_b // det, det_c // det)
-                                        break
-
-                                    if det_found:
-                                        checks += 1
-                                        if max_checks is not None and checks > max_checks:
-                                            return _sorted_and_trim(results, limit)
-                                        if max_combinations is not None and checks > max_combinations:
-                                            return _sorted_and_trim(results, limit)
-                                        if sol_int is None:
-                                            continue
-                                        a, b, c = sol_int
-                                        if a == 0 and b == 0 and c == 0:
-                                            continue
-                                        if a not in coeff_set or b not in coeff_set or c not in coeff_set:
-                                            continue
-
-                                        q0 = query.terms[q_start]
-                                        if a * seq1[s1_start] + b * seq2[s2_start] + c * seq3[s3_start] != q0:
-                                            continue
-                                        if match_len > 1:
-                                            q1 = query.terms[q_start + 1]
-                                            if (
-                                                a * seq1[s1_start + 1]
-                                                + b * seq2[s2_start + 1]
-                                                + c * seq3[s3_start + 1]
-                                                != q1
-                                            ):
-                                                continue
-                                        if match_len > 2:
-                                            q_last = query.terms[q_start + match_len - 1]
-                                            if (
-                                                a * seq1[s1_start + match_len - 1]
-                                                + b * seq2[s2_start + match_len - 1]
-                                                + c * seq3[s3_start + match_len - 1]
-                                                != q_last
-                                            ):
-                                                continue
-
-                                        ok = True
-                                        for j in range(match_len):
-                                            if (
-                                                a * seq1[s1_start + j]
-                                                + b * seq2[s2_start + j]
-                                                + c * seq3[s3_start + j]
-                                                != query.terms[q_start + j]
-                                            ):
-                                                ok = False
-                                                break
-                                        if not ok:
-                                            continue
-                                        triple_iter = [(a, b, c)]
-                                    else:
-                                        # Degenerate: brute force.
-                                        triple_iter = ((a, b, c) for a in coeff_list for b in coeff_list for c in coeff_list)
-
-                                for triple in triple_iter:
-                                    if triple is None:
-                                        continue
-                                    a, b, c = triple
+                                s1_start, s2_start, s3_start = q_start + s1, q_start + s2, q_start + s3
+                                columns = seq1, seq2, seq3, q
+                                starts = s1_start, s2_start, s3_start, q_start
+                                pivots = _linear_pivots(_aligned_rows(columns, starts, match_len), 3)
+                                if use_rational or pivots is not None:
+                                    if check_limit is not None and checks >= check_limit:
+                                        _pause_check_limit(cursor, position, checks)
+                                        return _sorted_and_trim(results, limit)
+                                    checks += 1
                                     if use_rational:
-                                        checks += 1
+                                        triple = _bounded_rational_coeffs(pivots)
+                                        if triple is None or not _linear_matches(columns, starts, match_len, *pivots):
+                                            continue
+                                        components = tuple(
+                                            col[start : start + match_len] for col, start in zip(columns[:3], starts)
+                                        )
+                                        if _rational_solution_is_pathological(triple, components, q[q_start : q_start + match_len]):
+                                            continue
                                     else:
-                                        # Degenerate brute-force path: count every evaluated triple.
-                                        if not det_found:
-                                            checks += 1
-                                    if max_checks is not None and checks > max_checks:
-                                        return _sorted_and_trim(results, limit)
-                                    if max_combinations is not None and checks > max_combinations:
-                                        return _sorted_and_trim(results, limit)
-                                    if not use_rational and not det_found and a == 0 and b == 0 and c == 0:
-                                        continue
-                                    if match_len:
-                                        if a * seq1[s1_start] + b * seq2[s2_start] + c * seq3[s3_start] != query.terms[q_start]:
+                                        numerators, det = pivots
+                                        if any(num % det for num in numerators):
                                             continue
-                                        if match_len > 1 and (
-                                            a * seq1[s1_start + 1] + b * seq2[s2_start + 1] + c * seq3[s3_start + 1]
-                                            != query.terms[q_start + 1]
-                                        ):
-                                            continue
-                                        if match_len > 2 and (
-                                            a * seq1[s1_start + match_len - 1]
-                                            + b * seq2[s2_start + match_len - 1]
-                                            + c * seq3[s3_start + match_len - 1]
-                                            != query.terms[q_start + match_len - 1]
-                                        ):
-                                            continue
-                                    ok = True
-                                    for j in range(match_len):
+                                        triple = tuple(num // det for num in numerators)
                                         if (
-                                            a * seq1[s1_start + j]
-                                            + b * seq2[s2_start + j]
-                                            + c * seq3[s3_start + j]
-                                            != query.terms[q_start + j]
+                                            not any(triple)
+                                            or any(coeff not in coeff_set for coeff in triple)
+                                            or not _linear_matches(columns, starts, match_len, triple)
                                         ):
-                                            ok = False
-                                            break
-                                    if not ok:
-                                        continue
+                                            continue
+                                    coefficient_steps = ((None, triple),)
+                                else:
+                                    coefficient_steps = cursor.seek(product(coeff_list, repeat=3), position)
+
+                                for coefficient_index, (a, b, c) in coefficient_steps:
+                                    if coefficient_index is not None:
+                                        if _check_step(
+                                            cursor, (*position, coefficient_index), deadline, time_fn, checks, check_limit,
+                                        ):
+                                            return _sorted_and_trim(results, limit)
+                                        checks += 1
+                                        if not (a or b or c) or not _linear_matches(columns, starts, match_len, (a, b, c)):
+                                            continue
                                     key = (rec1.id, rec2.id, rec3.id, t1.name, t2.name, t3.name, a, b, c, s1, s2, s3)
                                     if key in seen:
                                         continue
@@ -2608,6 +2241,7 @@ def search_three_sequence_combinations(
                                     if on_match is not None:
                                         on_match(m)
 
+    cursor.checks = checks
     return _sorted_and_trim(results, limit)
 
 
@@ -2624,7 +2258,7 @@ def _parse_prefix_key(prefix_key: str, n: int) -> tuple[int, ...] | None:
     if len(parts) < n:
         return None
     try:
-        return tuple(int(parts[i]) for i in range(int(n)))
+        return tuple(parse_decimal(parts[i]) for i in range(n))
     except ValueError:
         return None
 
@@ -2637,7 +2271,7 @@ def _needed_prefix_key(residual: Sequence[int], a: int, p1: Sequence[int], b: in
     """
     out: list[int] = []
     for r, x in zip(residual, p1):
-        num = int(r) - int(a) * int(x)
+        num = r - a * x
         if b == 1:
             out.append(num)
             continue
@@ -2647,7 +2281,7 @@ def _needed_prefix_key(residual: Sequence[int], a: int, p1: Sequence[int], b: in
         if num % b != 0:
             return None
         out.append(num // b)
-    return ",".join(str(v) for v in out)
+    return ",".join(format_decimal(v) for v in out)
 
 
 def search_two_sequence_combinations_expanded(
@@ -2698,7 +2332,8 @@ def search_two_sequence_combinations_expanded(
 
     t_start = time_fn()
     if max_time_s is not None and max_time_s <= 0:
-        return []
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit, dedupe_family=dedupe_family)
     deadline_s = (t_start + float(max_time_s)) if max_time_s is not None else None
 
     prefix_len = 5
@@ -2746,25 +2381,19 @@ def search_two_sequence_combinations_expanded(
             seen_idx1.add(idx)
             scan_order.append(idx)
 
+    # Shifts: only forward shifts supported by the DB schema.
+    shifts = tuple(s for s in index.shifts if s <= max_shift)
     fetcher = _SequenceFetcher(Path(db_path))
     try:
         for i, idx1 in cursor.seek(scan_order):
             if cursor.step((i,), deadline_s, time_fn):
                 return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
             rec1: SequenceRecord | None = None
-            bad_rec1 = False
 
             id1 = index.ids[idx1]
             len1 = index.lengths[idx1]
 
-            # Shifts: only forward shifts, and only those supported by the DB schema.
-            shifts = [s for s in range(0, max_shift + 1) if s in index.shifts]
-            if not shifts:
-                shifts = [0]
-
             for j, s1_shift in cursor.seek(shifts, (i,)):
-                if bad_rec1:
-                    break
                 if cursor.step((i, j), deadline_s, time_fn):
                     return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                 if len1 < qlen + s1_shift:
@@ -2776,35 +2405,43 @@ def search_two_sequence_combinations_expanded(
                 if pref1 is None:
                     continue
 
+                s1_terms = None
+                if rec1 is not None:
+                    if len(rec1.terms) < qlen + s1_shift:
+                        continue
+                    s1_terms = rec1.terms[s1_shift : s1_shift + qlen]
+                bad_rec1 = False
                 for k, a in cursor.seek(coeff_order, (i, j)):
                     if bad_rec1:
                         break
                     if cursor.step((i, j, k), deadline_s, time_fn):
                         return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                     for l, b in cursor.seek(coeff_order, (i, j, k)):
+                        if bad_rec1:
+                            break
                         if cursor.step((i, j, k, l), deadline_s, time_fn):
                             return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
+                        needed_key = _needed_prefix_key(q_prefix, a, pref1, b)
+                        if needed_key is None:
+                            continue
                         for m2, s2_shift in cursor.seek(shifts, (i, j, k, l)):
                             if cursor.step((i, j, k, l, m2), deadline_s, time_fn):
                                 return _sorted_and_trim(results, limit, dedupe_family=dedupe_family)
                             comp_val = _combo_complexity((a, b), (s1_shift, s2_shift), t_weights=(0.0, 0.0))
                             if max_complexity is not None and comp_val > max_complexity:
                                 continue
-                            needed_key = _needed_prefix_key(q_prefix, a, pref1, b)
-                            if needed_key is None:
-                                continue
                             idxs2 = _prefix_locations(index.by_prefix_by_shift[s2_shift], needed_key)
                             if not idxs2:
                                 continue
 
                             # Fetch rec1 lazily only on a potential hit.
-                            if rec1 is None:
-                                rec1 = fetcher.get(id1)
-                                if not rec1 or len(rec1.terms) < (qlen + s1_shift):
+                            if s1_terms is None:
+                                if rec1 is None:
+                                    rec1 = fetcher.get(id1)
+                                if rec1 is None or len(rec1.terms) < qlen + s1_shift:
                                     bad_rec1 = True
                                     break
-
-                            s1_terms = rec1.terms[s1_shift : s1_shift + qlen]
+                                s1_terms = rec1.terms[s1_shift : s1_shift + qlen]
 
                             for n, idx2 in cursor.seek(idxs2, (i, j, k, l, m2)):
                                 if cursor.step((i, j, k, l, m2, n), deadline_s, time_fn):
@@ -2983,7 +2620,8 @@ def search_three_sequence_combinations_expanded(
 
     t_start = time_fn()
     if max_time_s is not None and max_time_s <= 0:
-        return []
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit)
     deadline_s = (t_start + float(max_time_s)) if max_time_s is not None else None
 
     prefix_len = 5
@@ -3039,20 +2677,19 @@ def search_three_sequence_combinations_expanded(
 
     results = cursor.matches
 
+    @lru_cache(maxsize=8192)
+    def parsed_prefix(idx):
+        return _parse_prefix_key(index.prefixes[idx], prefix_len)
+
     fetcher = _SequenceFetcher(Path(db_path))
     try:
-        prefix_int_cache: dict[int, tuple[int, ...]] = {}
         for i, (_dist, idx3, best_c3) in cursor.seek(anchors):
             if cursor.step((i,), deadline_s, time_fn):
                 return _sorted_and_trim(results, limit)
             id3 = index.ids[idx3]
-            pref3_key = index.prefixes[idx3]
-            pref3 = prefix_int_cache.get(idx3)
+            pref3 = parsed_prefix(idx3)
             if pref3 is None:
-                pref3 = _parse_prefix_key(pref3_key, prefix_len)
-                if pref3 is None:
-                    continue
-                prefix_int_cache[idx3] = pref3
+                continue
             rec3 = fetcher.get(id3)
             if not rec3 or len(rec3.terms) < qlen:
                 continue
@@ -3071,13 +2708,9 @@ def search_three_sequence_combinations_expanded(
                     if idx1 == idx3:
                         continue
                     id1 = index.ids[idx1]
-                    pref1_key = index.prefixes[idx1]
-                    pref1 = prefix_int_cache.get(idx1)
+                    pref1 = parsed_prefix(idx1)
                     if pref1 is None:
-                        pref1 = _parse_prefix_key(pref1_key, prefix_len)
-                        if pref1 is None:
-                            continue
-                        prefix_int_cache[idx1] = pref1
+                        continue
                     rec1: SequenceRecord | None = None
                     bad_rec1 = False
                     s1: list[int] | None = None
@@ -3211,7 +2844,8 @@ def search_mod_class_combinations(
 
     t_start = time_fn()
     if max_time_s is not None and max_time_s <= 0:
-        return []
+        cursor.paused = True
+        return _sorted_and_trim(cursor.matches, limit)
     deadline_s = (t_start + float(max_time_s)) if max_time_s is not None else None
 
     prefix_len = 5
@@ -3260,7 +2894,7 @@ def search_mod_class_combinations(
             # shifted index for a handful of residue-class keys.
             cand_by_r: list[list[tuple[str, int]]] = []
             for r, cls in enumerate(classes):
-                key_txt = ",".join(str(v) for v in cls[:prefix_len])
+                key_txt = ",".join(format_decimal(v) for v in cls[:prefix_len])
                 found: list[tuple[str, int]] = []
                 for s in shifts:
                     if deadline_s is not None and time_fn() >= deadline_s:
@@ -3402,5 +3036,6 @@ def search_mod_class_combinations(
         )
         return results[:limit] if limit else results
     finally:
+        fetcher.close()
         lookup.close()
         fetcher.close()

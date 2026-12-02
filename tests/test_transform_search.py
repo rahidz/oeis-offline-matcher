@@ -1,3 +1,4 @@
+from itertools import count
 from pathlib import Path
 
 import pytest
@@ -14,10 +15,13 @@ from oeis_matcher.transforms import (
     cumulative_product_transform,
     default_transforms,
     diff_transform,
+    hankel_transform,
+    j_fraction_transform,
     make_affine,
     make_scale,
     make_shift,
     omega_transform,
+    s_fraction_transform,
 )
 
 
@@ -69,14 +73,90 @@ def test_transform_scale_hits_scaled_sequence(tmp_path: Path):
     assert hit.explanation and "Multiply by 2" in hit.explanation
 
 
+def test_complexity_cap_does_not_let_an_expensive_chain_shadow_a_cheap_one(tmp_path):
+    stripped, names = _make_sample_raw(tmp_path)
+    db = tmp_path / "oeis.db"
+    build_index(stripped, names, None, db)
+
+    transforms = [Transform("expensive_twice", make_scale(2).func, complexity=4), make_scale(2)]
+    hits = search_transform_matches(
+        parse_query("1,2,3,4,5"), db, transforms=transforms, max_depth=1, max_complexity=0.7,
+    )
+    assert [(m.id, m.transform_desc) for m in hits] == [("A100000", "scale(2)")]
+
+
+def test_transform_prefix_score_is_independent_of_target_domain_origin(tmp_path):
+    stripped, offsets = tmp_path / "stripped.txt", tmp_path / "offsets.txt"
+    origins = {"A800001": -1, "A800002": 0, "A800003": 1}
+    stripped.write_text("".join(f"{seq_id} 2,4,6,8,10\n" for seq_id in origins))
+    offsets.write_text("".join(f"{seq_id} {origin},1\n" for seq_id, origin in origins.items()))
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db, offsets_path=offsets)
+
+    hits = search_transform_matches(parse_query("1,2,3,4,5"), db, transforms=[make_scale(2)], max_depth=1)
+
+    assert {hit.id: hit.seq_offset[0] for hit in hits} == origins
+    assert len({hit.score for hit in hits}) == 1
+
+
+@pytest.mark.parametrize("transform", [hankel_transform(), s_fraction_transform(), j_fraction_transform("beta")])
+def test_moment_transforms_can_retrieve_constant_coefficients(tmp_path, transform):
+    stripped = tmp_path / "stripped.txt"
+    stripped.write_text("A000012 " + ",".join(["1"] * 10) + "\n")
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db)
+    query = parse_query("1,1,2,5,14,42,132,429,1430,4862")
+    [hit] = search_transform_matches(query, db, transforms=[transform], max_depth=1)
+    assert hit.id == "A000012" and hit.transform_desc == transform.name
+
+
+def test_indexed_subsequence_pass_preserves_wide_fallback_and_resume(tmp_path):
+    stripped = tmp_path / "stripped.txt"
+    stripped.write_text(
+        "A800000 2,6,10,18,30,43\n"  # Prefix key collision, not a valid match.
+        "A800001 7,2,6,10,18,30,44\n"  # Indexed at offset 1.
+        "A800002 6,6,6,6,6,6,2,6,10,18,30,44\n"  # Fallback at offset 6.
+    )
+    db = tmp_path / "oeis.db"
+    build_index(stripped, None, None, db)
+    query = parse_query("1,3,5,9,15,22", allow_subsequence=True)
+    settings = dict(transforms=[make_scale(3), make_scale(2)], max_depth=1, full_scan=True)
+
+    seen = []
+    expected = search_transform_matches(query, db, on_match=seen.append, **settings)
+    assert [(m.id, m.offset) for m in seen] == [("A800001", 1), ("A800002", 6)]
+    assert len(expected) == 2
+
+    row = {}
+    checkpoints = []
+    resumed = []
+    for _ in range(10):
+        clock = count()
+        cursor = SearchCursor(row)
+        hits = search_transform_matches(
+            query, db, on_match=resumed.append, cursor=cursor,
+            time_fn=lambda: next(clock) / 1000, max_time_s=0.015, **settings
+        )
+        if not cursor.paused:
+            break
+        row = cursor.snapshot()
+        checkpoints.append(row["position"])
+    else:
+        pytest.fail("transform subsequence search did not resume past both passes")
+    assert checkpoints[0][0] == 0
+    assert checkpoints[-1][0] == 1
+    assert all(a < b for a, b in zip(checkpoints, checkpoints[1:]))
+    assert hits == expected and resumed == seen
+
+
 def test_bounded_factorization_recognizes_large_prime_cofactor():
     # This signed Stirling transform output previously ran trial division for
     # the square root of its final prime factor, ignoring the search deadline.
     assert _factor(427303243948082917274, lambda: False) == {2: 1, 137: 1, 1559500890321470501: 1}
 
 
-def test_factorization_checks_deadline_during_trial_division():
-    time_up = iter([False, False, True])
+def test_factorization_checks_deadline_during_rho():
+    time_up = iter([False] * 15 + [True])
     with pytest.raises(_TransformDeadlineReached):
         _factor(1_000_000_007 * 1_000_000_009, lambda: next(time_up))
 
@@ -86,7 +166,7 @@ def test_hard_factorization_does_not_block_other_chains(tmp_path: Path):
     db = tmp_path / "oeis.db"
     build_index(stripped, names, None, db, max_terms=10)
     query = parse_query("1,2,3,4,5")
-    semiprime = 1_000_000_007 * 1_000_000_009
+    semiprime = (2**61 - 1) * (2**89 - 1)
     cursor = SearchCursor()
 
     matches = search_transform_matches(

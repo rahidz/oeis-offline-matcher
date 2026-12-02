@@ -13,18 +13,24 @@ Notes:
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import tempfile
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Dict, Optional, Union
 from urllib.parse import urlparse
 
 from . import USER_AGENT
+from .file_io import publication_lock, staged_path
 
 DEFAULT_STRIPPED_URL = "https://oeis.org/stripped.gz"
 DEFAULT_NAMES_URL = "https://oeis.org/names.gz"
 DEFAULT_OEISDATA_REPO = "https://github.com/oeis/oeisdata"
+HTTP_TIMEOUT_S = 30
+CLONE_TIMEOUT_S = 600
 
 
 def _coerce_local_path(url: Union[str, Path]) -> Optional[Path]:
@@ -36,13 +42,12 @@ def _coerce_local_path(url: Union[str, Path]) -> Optional[Path]:
         return url
 
     parsed = urlparse(str(url))
-    if parsed.scheme in ("", "file"):
-        # file:///tmp/x -> /tmp/x ; bare relative paths also handled
-        candidate = Path(parsed.path)
-        if parsed.netloc and parsed.scheme == "file":
-            # Preserve netloc for file://host/path; treat host as root prefix.
-            candidate = Path(f"/{parsed.netloc}{parsed.path}")
-        return candidate
+    if not parsed.scheme:
+        return Path(url)
+    if parsed.scheme == "file":
+        path = urllib.request.url2pathname(parsed.path)
+        # Preserve the existing local root prefix convention for non-localhost URIs.
+        return Path(f"/{parsed.netloc}{path}" if parsed.netloc not in ("", "localhost") else path)
 
     candidate_path = Path(str(url))
     return candidate_path if candidate_path.exists() else None
@@ -59,23 +64,27 @@ def download_file(url: Union[str, Path], dest: Path, *, force: bool = False, chu
         return {"path": dest, "status": "skipped", "bytes": dest.stat().st_size}
 
     local_src = _coerce_local_path(url)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.unlink(missing_ok=True)
-
     try:
-        if local_src and local_src.exists():
-            with local_src.open("rb") as inp, tmp.open("wb") as out:
-                shutil.copyfileobj(inp, out, length=chunk_size)
-        else:
-            request = urllib.request.Request(str(url), headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request) as resp, tmp.open("wb") as out:
-                shutil.copyfileobj(resp, out, length=chunk_size)
-        tmp.replace(dest)
-    except Exception as exc:  # pragma: no cover - propagated for caller to handle
-        tmp.unlink(missing_ok=True)
+        with staged_path(dest) as tmp:
+            if local_src is not None:
+                with local_src.open("rb") as inp, tmp.open("wb") as out:
+                    shutil.copyfileobj(inp, out, length=chunk_size)
+            else:
+                request = urllib.request.Request(str(url), headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as resp, tmp.open("wb") as out:
+                    shutil.copyfileobj(resp, out, length=chunk_size)
+            size = tmp.stat().st_size
+            if force:
+                tmp.replace(dest)
+            else:
+                try:
+                    os.link(tmp, dest)  # Publish only if another writer did not beat us to it.
+                except FileExistsError:
+                    return {"path": dest, "status": "skipped", "bytes": dest.stat().st_size}
+    except (OSError, ValueError, HTTPException) as exc:
         raise RuntimeError(f"Failed to download {url}: {exc}") from exc
 
-    return {"path": dest, "status": "downloaded", "bytes": dest.stat().st_size}
+    return {"path": dest, "status": "downloaded", "bytes": size}
 
 
 def clone_oeisdata_repo(dest: Path, *, repo_url: str = DEFAULT_OEISDATA_REPO, force: bool = False) -> Dict:
@@ -84,41 +93,45 @@ def clone_oeisdata_repo(dest: Path, *, repo_url: str = DEFAULT_OEISDATA_REPO, fo
     """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    work = dest.with_name(f".{dest.name}.clone-tmp")
-    clone = work / "repo"
-    backup = work / "previous"
-    if (backup.exists() or backup.is_symlink()) and not (dest.exists() or dest.is_symlink()):
-        backup.replace(dest)
-    shutil.rmtree(work, ignore_errors=True)
-    if (dest.exists() or dest.is_symlink()) and not force:
-        return {"path": dest, "status": "skipped"}
-    work.mkdir()
-    preserve_work = False
-    try:
+    recovery = dest.with_name(f".{dest.name}.clone-tmp")
+    backup = recovery / "previous"
+
+    def recover() -> None:
+        if (backup.exists() or backup.is_symlink()) and not (dest.exists() or dest.is_symlink()):
+            backup.replace(dest)
+        if recovery.exists():
+            shutil.rmtree(recovery)
+
+    with publication_lock(dest):
+        recover()
+        if (dest.exists() or dest.is_symlink()) and not force:
+            return {"path": dest, "status": "skipped"}
+
+    with tempfile.TemporaryDirectory(prefix=f".{dest.name}.clone-", dir=dest.parent) as work:
+        clone = Path(work) / "repo"
         result = subprocess.run(
-            ["git", "clone", "--depth", "1", repo_url, str(clone)],
+            ["git", "clone", "--depth", "1", "--", repo_url, str(clone)],
             text=True,
             capture_output=True,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            stdin=subprocess.DEVNULL,
+            timeout=CLONE_TIMEOUT_S,
+            check=False,
         )
-        if result.returncode != 0:  # pragma: no cover - surfaced to caller
+        if result.returncode != 0:
             raise RuntimeError(f"git clone failed: {result.stderr.strip()}")
 
-        if dest.exists() or dest.is_symlink():
-            if not force:  # Destination appeared while the clone was running.
-                return {"path": dest, "status": "skipped"}
-            dest.replace(backup)
-        try:
-            clone.replace(dest)
-        except BaseException:
-            if (backup.exists() or backup.is_symlink()) and not (dest.exists() or dest.is_symlink()):
-                try:
-                    backup.replace(dest)
-                except BaseException:
-                    preserve_work = True
-            raise
-    finally:
-        if not preserve_work:
-            shutil.rmtree(work, ignore_errors=True)
+        with publication_lock(dest):
+            recover()
+            if dest.exists() or dest.is_symlink():
+                if not force:  # Destination appeared while the clone was running.
+                    return {"path": dest, "status": "skipped"}
+                recovery.mkdir()
+                dest.replace(backup)
+            try:
+                clone.replace(dest)
+            finally:
+                recover()
 
     return {"path": dest, "status": "cloned"}
 

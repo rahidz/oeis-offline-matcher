@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import json
 import signal
+import sqlite3
 import sys
 import threading
 import time
 import tomllib
+from contextlib import closing
 from html.parser import HTMLParser
 from http.client import HTTPMessage
 from importlib import resources
-from io import BytesIO, StringIO
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -42,8 +44,9 @@ class _UIParser(HTMLParser):
             self.command = values["data-command"]
             self.commands.add(self.command)
             self.flags[self.command] = set()
-        if self.command and "data-flag" in values:
-            self.flags[self.command].add(values["data-flag"])
+        for attr in ("data-flag", "data-unchecked-flag"):
+            if self.command and attr in values:
+                self.flags[self.command].add(values[attr])
         if tag in {"link", "script"}:
             self.assets.add(values.get("href") or values.get("src"))
         if tag == "input" and values.get("name") == "preset":
@@ -69,6 +72,10 @@ def _request(handler, method, path, body=b"", content_type=None, extra_headers=N
     request.headers["Content-Length"] = str(len(body))
     if content_type:
         request.headers["Content-Type"] = content_type
+    if method in {"POST", "DELETE"} and "X-OEIS-Token" not in (extra_headers or {}):
+        status, _, data = _request(handler, "GET", "/api/session")
+        assert status == 200
+        request.headers["X-OEIS-Token"] = json.loads(data)["token"]
     for key, value in (extra_headers or {}).items():
         if key in request.headers:
             request.headers.replace_header(key, value)
@@ -98,7 +105,7 @@ class _Process:
 
     def __init__(self, release, started, stdout='{"answer":42}', stderr=""):
         self.release, self.started = release, started
-        self.stdout, self.stderr = StringIO(stdout), StringIO(stderr)
+        self.stdout, self.stderr = BytesIO(stdout.encode()), BytesIO(stderr.encode())
         self.returncode = None
 
     def poll(self):
@@ -143,6 +150,10 @@ def test_home_exposes_every_workflow_and_search_profile():
     assert {"affine", "affine-index", "bwindow", "opportunities"} <= parser.commands & web.JSON_COMMANDS
     assert parser.profiles == {"fast", "deep", "max"}
     assert {"/app.css", "/app.js"} <= parser.assets
+    assert parser.flags == {
+        command: {"--" + flag for group in option_groups for flag in group.split()}
+        for command, option_groups in web.JOB_OPTIONS.items()
+    }
 
 
 def test_every_analyze_expert_control_has_hover_help():
@@ -151,7 +162,7 @@ def test_every_analyze_expert_control_has_hover_help():
 
     assert parser.expert_labels == parser.expert_controls
     assert len(parser.expert_help) == parser.expert_labels
-    assert {"--bfile-windows", "--bfile-db", "--prediction-horizon", "--index-origin", "--term-costs", "--max-term-cost"} <= parser.flags["analyze"]
+    assert {"--bfile-windows", "--prediction-horizon", "--index-origin", "--term-costs", "--max-term-cost"} <= parser.flags["analyze"]
 
 
 def test_every_sequence_search_exposes_excluded_ids():
@@ -242,7 +253,7 @@ def test_job_start_poll_result_and_single_active(monkeypatch):
     assert job["output"] == {"answer": 42}
     assert job["output_type"] == "json"
     assert job["stderr"] == "diagnostic"
-    assert calls[0][0] == [sys.executable, "-m", "oeis_matcher.cli", "analyze", "1,2,3", "--fast", "--json"]
+    assert calls[0][0] == [sys.executable, "-m", "oeis_matcher.cli", "analyze", "--fast", "--json", "--", "1,2,3"]
     status, _, body = _request(handler, "GET", f"/api/jobs/{job_id}")
     assert status == 200 and json.loads(body)["returncode"] == 0
 
@@ -270,6 +281,51 @@ def test_job_request_validation(body, content_type, expected):
     assert isinstance(json.loads(payload)["error"], str)
 
 
+def test_writes_require_the_current_workbench_token():
+    handler = web.make_handler(web.JobManager())
+    other = web.make_handler(web.JobManager())
+    _, _, session = _request(other, "GET", "/api/session")
+    token = json.loads(session)["token"]
+    for method, path in [("POST", "/api/jobs"), ("POST", "/api/investigations"), ("DELETE", "/api/jobs/a")]:
+        status, _, body = _request(handler, method, path, extra_headers={"X-OEIS-Token": token})
+        assert status == 403
+        assert "session token" in json.loads(body)["error"]
+
+
+@pytest.mark.parametrize(
+    ("command", "args"),
+    [("analyze", ["--limit", "--fast", "--", "1,2,3"]),
+     ("analyze", ["--db=configured.db", "--", "1,2,3"]),
+     ("status", ["--limit=10"]),
+     ("status", ["unexpected"])],
+)
+def test_web_options_are_command_specific_and_have_fixed_arity(command, args, tmp_path):
+    manager = web.JobManager(investigations_path=tmp_path / "investigations.sqlite3")
+    with pytest.raises(ValueError):
+        manager.start(command, args)
+    assert manager.list()["jobs"] == []
+
+
+def test_workbench_checkpoint_uses_a_named_file_in_its_own_directory(tmp_path):
+    args = web._job_args("analyze", ["--resume", "--checkpoint", "first-run", "--", "2,3,5"], tmp_path)
+    assert args == ["--resume", f"--checkpoint={tmp_path / 'first-run.json'}", "--json", "--", "2,3,5"]
+    with pytest.raises(ValueError, match="must be a name"):
+        web._job_args("analyze", ["--checkpoint=folder/first-run.json", "2,3,5"], tmp_path)
+    with pytest.raises(ValueError, match="choose a checkpoint name"):
+        web._job_args("analyze", ["--resume", "2,3,5"], tmp_path)
+
+
+def test_incomplete_request_is_not_started():
+    manager = web.JobManager()
+    status, _, body = _request(
+        web.make_handler(manager), "POST", "/api/jobs", {"command": "status"}, "application/json",
+        extra_headers={"Content-Length": "128"},
+    )
+    assert status == 400
+    assert json.loads(body)["error"] == "incomplete request body"
+    assert manager.list()["jobs"] == []
+
+
 def test_delete_cancels_running_job_and_keeps_output(monkeypatch):
     release, started = threading.Event(), threading.Event()
     process = _Process(release, started, stdout="partial output\n", stderr="stopped")
@@ -291,6 +347,57 @@ def test_delete_cancels_running_job_and_keeps_output(monkeypatch):
     assert manager.list()["active_job_id"] is None
     if web.os.name != "nt":
         assert signals == [(process.pid, signal.SIGTERM)]
+
+
+def test_cancel_after_process_exit_leaves_clean_result(monkeypatch):
+    exited, finalize = threading.Event(), threading.Event()
+    release = threading.Event()
+    release.set()
+    process = _Process(release, threading.Event())
+    monkeypatch.setattr(web.subprocess, "Popen", lambda *args, **kwargs: process)
+    manager = web.JobManager()
+    capture = manager._capture
+
+    def pause_after_capture(job, child):
+        saved = capture(job, child)
+        exited.set()
+        assert finalize.wait(2)
+        return saved
+
+    monkeypatch.setattr(manager, "_capture", pause_after_capture)
+    job_id = manager.start("analyze", ["1,2,3"])["id"]
+    try:
+        assert exited.wait(1)
+        assert not manager.cancel(job_id)["cancel_requested"]
+    finally:
+        finalize.set()
+        job = _wait_for(manager, job_id, "completed")
+    assert job["output"] == {"answer": 42}
+
+
+def test_stage_progress_is_visible_while_analyze_runs(monkeypatch):
+    release, started = threading.Event(), threading.Event()
+    event = {"kind": "stage_start", "stage": "transform"}
+    process = _Process(release, started, stderr=f"OEIS_EVENT {json.dumps(event)}\ndiagnostic\n")
+    monkeypatch.setattr(web.subprocess, "Popen", lambda *args, **kwargs: process)
+    manager = web.JobManager()
+    handler = web.make_handler(manager)
+    job_id = manager.start("analyze", ["1,2,3"])["id"]
+    try:
+        assert started.wait(1)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            _, _, body = _request(handler, "GET", f"/api/jobs/{job_id}")
+            job = json.loads(body)
+            if job.get("progress") == event:
+                break
+            threading.Event().wait(0.005)
+        else:
+            pytest.fail("Analyze stage progress was not published")
+        assert job["status"] == "running"
+    finally:
+        release.set()
+    assert _wait_for(manager, job_id, "completed")["stderr"] == "diagnostic\n"
 
 
 @pytest.mark.skipif(web.os.name == "nt", reason="terminating the Analyze supervisor uses POSIX signals")
@@ -407,18 +514,24 @@ def test_json_responses_preserve_large_integers_and_normalize_nonfinite_values(m
     assert json.loads(body) == {"safe": 2**53 - 1, "large": str(2**53), "negative": str(-(2**53)), "values": [None, None]}
 
 
-def test_job_output_is_capped(monkeypatch):
+@pytest.mark.parametrize(
+    ("command", "args", "returncode", "status"),
+    [("status", [], 0, "completed"), ("analyze", ["1,2,3"], 0, "completed"),
+     ("analyze", ["1,2,3"], 130, "cancelled")],
+)
+def test_job_output_is_capped(monkeypatch, command, args, returncode, status):
     monkeypatch.setattr(web, "MAX_OUTPUT", 8)
     release = threading.Event()
     release.set()
-    process = _Process(release, threading.Event(), stdout="0123456789", stderr="abcdefghij")
+    process = _Process(release, threading.Event(), stdout="0123456789", stderr="αβγδε")
+    process.returncode = returncode
     monkeypatch.setattr(web.subprocess, "Popen", lambda *args, **kwargs: process)
     manager = web.JobManager()
 
-    job = _wait_for(manager, manager.start("status", [])["id"], "completed")
+    job = _wait_for(manager, manager.start(command, args)["id"], status)
 
     assert job["output"] == "01234567"
-    assert job["stderr"] == "abcdefgh"
+    assert job["stderr"] == "αβγδ"
     assert job["output_truncated"] is True
 
 
@@ -510,7 +623,6 @@ def test_investigation_keeps_full_runs_and_notes_across_server_restart(monkeypat
         return _Process(release, threading.Event(), stdout=json.dumps(next(answer)))
 
     monkeypatch.setattr(web.subprocess, "Popen", popen)
-    monkeypatch.setattr(web, "MAX_OUTPUT", 32)  # Analysis JSON remains complete.
     manager = web.JobManager(investigations_path=db)
     handler = web.make_handler(manager)
     args = ["--fast", "--show-terms=0", "--", ",".join(map(str, query))]
@@ -525,12 +637,29 @@ def test_investigation_keeps_full_runs_and_notes_across_server_restart(monkeypat
         "title": "Diagonal experiment", "notes": notes, "exclusion": {"key": "other", "label": "Unrelated analogy"},
     }, "application/json")
     assert status == 200
+
+    saving, allow_save = threading.Event(), threading.Event()
+    append_run = manager.investigations.append_run
+
+    def delayed_append(*args):
+        saving.set()
+        assert allow_save.wait(2)
+        append_run(*args)
+
+    monkeypatch.setattr(manager.investigations, "append_run", delayed_append)
     status, _, body = _request(handler, "POST", "/api/jobs", {
         "command": "analyze", "args": [*args[:-1], f"{args[-1]},{predicted}"],
         "investigation_id": investigation_id, "parent_run_id": first,
     }, "application/json")
     assert status == 202
     second = json.loads(body)["id"]
+    try:
+        assert saving.wait(1)
+        assert manager.lock.acquire(timeout=0.5), "saving the investigation blocked JobManager"
+        manager.lock.release()
+        assert manager.get(second)["status"] == "running"
+    finally:
+        allow_save.set()
     _wait_for(manager, second, "completed")
     manager.close()
 
@@ -555,3 +684,5 @@ def test_investigation_keeps_full_runs_and_notes_across_server_restart(monkeypat
         "exclusion": {"key": "other", "label": None},
     }, "application/json")
     assert status == 200 and json.loads(body)["ruled_out"] == {}
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)

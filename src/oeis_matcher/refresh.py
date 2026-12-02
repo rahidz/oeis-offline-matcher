@@ -13,16 +13,22 @@ from .bfiles import _is_lfs_pointer, build_bfile_index, fetch_bfiles, iter_bfile
 from .build_index import build_index
 from .config import load_config
 from .freshness import update_build_metadata, update_sync_metadata
-from .oeis_data import load_metadata_from_oeisdata, load_names, load_stripped
 from .sync import DEFAULT_NAMES_URL, DEFAULT_STRIPPED_URL, download_file
+
+_GIT_TIMEOUT = 900
+_LFS_TIMEOUT = 300
+
+
+def _git_env() -> dict[str, str]:
+    return {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
 
 
 def update_mirror(repo: Path) -> None:
     # Fetching a shallow tip avoids downloading months of export history.
     # Detached checkout preserves local b-file repairs; Git refuses overlaps.
-    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
-    subprocess.run(["git", "-C", str(repo), "fetch", "--depth", "1", "origin", "main"], check=True, env=env)
-    subprocess.run(["git", "-C", str(repo), "switch", "--quiet", "--detach", "origin/main"], check=True, env=env)
+    for args in (["fetch", "--depth", "1", "origin", "main"],
+                 ["switch", "--quiet", "--detach", "origin/main"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True, env=_git_env(), timeout=_GIT_TIMEOUT)
 
 
 def refresh_bfiles(repo: Path) -> dict:
@@ -32,13 +38,22 @@ def refresh_bfiles(repo: Path) -> dict:
     for start in range(0, len(pending), 256):
         batch = pending[start : start + 256]
         paths = [path.relative_to(repo).as_posix() for _, path in batch]
-        fetched = subprocess.run(
-            ["git", "-C", str(repo), "-c", "lfs.concurrenttransfers=2", "lfs", "fetch",
-             "--include=" + ",".join(paths), "--exclude=", "origin", "HEAD"],
-        )
-        if fetched.returncode:
-            print("[bfiles] some LFS objects unavailable; trying canonical OEIS downloads", flush=True)
-        subprocess.run(["git", "-C", str(repo), "lfs", "checkout", *paths], check=True)
+        # Checkout can salvage objects fetched before LFS failed. Any pointers
+        # it cannot fill are handled by the direct-download pass.
+        for args in (
+            ["fetch", "--include=" + ",".join(paths), "--exclude=", "origin", "HEAD"],
+            ["checkout", "--", *paths],
+        ):
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(repo), "-c", "lfs.concurrenttransfers=2", "lfs", *args],
+                    env=_git_env(), timeout=_LFS_TIMEOUT, check=False,
+                )
+                if not result.returncode:
+                    continue
+            except subprocess.TimeoutExpired:
+                print(f"[bfiles] git lfs {args[0]} timed out", flush=True)
+            print(f"[bfiles] git lfs {args[0]} incomplete; will try canonical OEIS downloads", flush=True)
 
     remaining = [seq_id for seq_id, path in pending if _is_lfs_pointer(path)]
 
@@ -79,35 +94,11 @@ def refresh(
         offsets_path, formulas_path = stage / "offsets.txt", stage / "formulas.txt"
         download_file(stripped_url, stripped)
         download_file(names_url, names)
-        keywords, offsets, formulas = load_metadata_from_oeisdata(repo)
-        with keywords_path.open("w", encoding="utf-8") as output:
-            for seq_id, tags in sorted(keywords.items()):
-                output.write(f"{seq_id} {','.join(tags)}\n")
-        with offsets_path.open("w", encoding="utf-8") as output:
-            for seq_id, pair in sorted(offsets.items()):
-                output.write(f"{seq_id} {pair[0]},{pair[1]}\n")
-        with formulas_path.open("w", encoding="utf-8") as output:
-            for seq_id, text in sorted(formulas.items()):
-                for line in text.splitlines():
-                    output.write(f"{seq_id} {line}\n")
-
-        titles = load_names(names)
-        count = 0
-        missing = []
-        for record in load_stripped(stripped):
-            count += 1
-            if not keywords.get(record.id) or record.id not in titles:
-                missing.append(record.id)
-        if not count or missing:
-            raise RuntimeError(
-                f"Inconsistent exports: {count} sequences, {len(missing)} missing names/keywords "
-                f"({', '.join(missing[:10])}); current database preserved"
-            )
-        print(f"[refresh] rebuilding {count} sequences", flush=True)
+        print("[refresh] staging metadata and rebuilding main database", flush=True)
         stats = build_index(
-            stripped, names, keywords_path, paths["db"],
-            offsets_path=offsets_path, formulas_path=formulas_path,
+            stripped, names, None, paths["db"], oeisdata_root=repo,
             max_terms=cfg["limits"]["max_terms"],
+            refresh_exports=(keywords_path, offsets_path, formulas_path),
         )
         for source, destination in (
             (stripped, paths["stripped"]), (names, paths["names"]),
@@ -119,7 +110,10 @@ def refresh(
 
     sync_stats = {key: {"path": paths[key], "status": "downloaded"} for key in ("stripped", "names", "keywords")}
     sync_stats["oeisdata"] = {"path": repo, "status": "updated"}
-    mirror_url = subprocess.check_output(["git", "-C", str(repo), "remote", "get-url", "origin"], text=True).strip()
+    mirror_url = subprocess.check_output(
+        ["git", "-C", str(repo), "remote", "get-url", "origin"],
+        text=True, env=_git_env(), timeout=10,
+    ).strip()
     update_sync_metadata(
         metadata_path, stripped_source=stripped_url, names_source=names_url,
         keywords_source=mirror_url, oeisdata_source=mirror_url,

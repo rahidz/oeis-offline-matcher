@@ -6,9 +6,11 @@ from pathlib import Path
 
 import pytest
 
+from oeis_matcher import build_index as build_index_module
 from oeis_matcher import refresh as refresh_module
 from oeis_matcher.build_index import build_index
 from oeis_matcher.config import DEFAULT_CONFIG
+from oeis_matcher.search import search_catalog
 from oeis_matcher.storage import iter_sequences
 
 
@@ -43,13 +45,14 @@ def refresh_workspace(tmp_path: Path):
     (repo / "files" / "A700" / "b700000.txt").write_text("0 999\n", encoding="utf-8")
 
     (seq / "A700000.seq").write_text(
-        "%K A700000 nonn,more\n%O A700000 1,2\n%F A700000 a(n) = 10*n.\n",
+        "%K A700000 nonn,more\n%O A700000 1,2\n%F A700000 a(n) = 10*n.\n%C A700000 Counting decagons; compare A700001.\n",
         encoding="utf-8",
     )
     (seq / "A700001.seq").write_text(
         "%K A700001 nonn,easy\n%O A700001 1,1\n%F A700001 a(n) = n^2.\n",
         encoding="utf-8",
     )
+    (seq / "A700002.seq").write_text("%K A700002 more\n", encoding="utf-8")
     _commit(origin)
 
     raw = tmp_path / "raw"
@@ -76,13 +79,28 @@ def refresh_workspace(tmp_path: Path):
     return cfg, origin, repo, sources
 
 
-def test_refresh_updates_all_metadata_and_preserves_unrelated_repairs(refresh_workspace):
+def test_refresh_updates_all_metadata_and_preserves_unrelated_repairs(refresh_workspace, monkeypatch):
     cfg, origin, repo, sources = refresh_workspace
+    opened = []
+    original_open = Path.open
+
+    def open_tracked(path, *args, **kwargs):
+        if path.is_relative_to(repo / "seq") and path.suffix == ".seq":
+            opened.append(path.stem)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_tracked)
     stats = refresh_module.refresh(
         cfg, repo=repo, stripped_url=(sources / "stripped.gz").as_uri(),
         names_url=(sources / "names.gz").as_uri(), skip_bfiles=True,
     )
     assert stats["inserted"] == 2
+    assert opened == ["A700000", "A700001", "A700002"]
+    result = search_catalog("comment:decagons", db_path=cfg["paths"]["db"])
+    assert result["diagnostics"]["profiles_indexed"] and result["diagnostics"]["enriched_metadata"]
+    assert [row["id"] for row in result["results"]] == ["A700000"]
+    inbound = search_catalog("A700001", db_path=cfg["paths"]["db"])["results"][0]
+    assert inbound["evidence"]["notability"]["components"]["inbound_links"] > 0
     first, second = list(iter_sequences(Path(cfg["paths"]["db"])))
     assert first.terms == [10, 20, 30]
     assert first.name == "Multiples of ten"
@@ -93,7 +111,7 @@ def test_refresh_updates_all_metadata_and_preserves_unrelated_repairs(refresh_wo
     assert second.offset == (1, 1)
     assert second.formula == "a(n) = n^2."
     raw = Path(cfg["paths"]["stripped"]).parent
-    assert (raw / "keywords.txt").read_text() == "A700000 nonn,more\nA700001 nonn,easy\n"
+    assert (raw / "keywords.txt").read_text() == "A700000 nonn,more\nA700001 nonn,easy\nA700002 more\n"
     assert (raw / "offsets.txt").read_text() == "A700000 1,2\nA700001 1,1\n"
     assert (raw / "formulas.txt").read_text() == "A700000 a(n) = 10*n.\nA700001 a(n) = n^2.\n"
     assert (raw / "stripped.gz").read_bytes() == (sources / "stripped.gz").read_bytes()
@@ -116,10 +134,10 @@ def test_failed_refresh_preserves_database_and_raw_exports(refresh_workspace, mo
     names_url = (sources / ("absent.gz" if failure == "download" else "names.gz")).as_uri()
     before = {Path(value): Path(value).read_bytes() for value in cfg["paths"].values()}
 
-    def unexpected_build(*args, **kwargs):
-        pytest.fail("refresh must validate/download before building")
+    def unexpected_install(*args, **kwargs):
+        pytest.fail("refresh must validate/download before installing")
 
-    monkeypatch.setattr(refresh_module, "build_index", unexpected_build)
+    monkeypatch.setattr(build_index_module, "_replace_database", unexpected_install)
     expected = "Inconsistent exports" if failure == "missing-keywords" else "Failed to download"
     with pytest.raises(RuntimeError, match=expected):
         refresh_module.refresh(
@@ -145,9 +163,13 @@ def test_refresh_bfiles_uses_targeted_lfs_then_direct_fallback(tmp_path: Path, m
 
     def run(command, **kwargs):
         commands.append(command)
+        assert kwargs["timeout"] > 0
+        assert kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
         if "checkout" in command:
             (files / "b700000.txt").write_text("0 1\n", encoding="utf-8")
-        return subprocess.CompletedProcess(command, 1 if "fetch" in command else 0)
+        if "checkout" in command and not direct_fails:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 1)
 
     def fetch(ids, *, dest_root):
         assert dest_root == tmp_path / "files"

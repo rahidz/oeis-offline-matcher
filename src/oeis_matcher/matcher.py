@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional
 import time
 from .config import load_config
 from .evidence import exact_evidence
-from .similarity import growth_rate
+from .similarity import growth_rate, variance
 
 from .models import Match, SequenceQuery, SequenceRecord
 from .storage import iter_sequences, iter_sequences_by_prefix, iter_sequences_filtered
@@ -172,17 +173,9 @@ def candidate_sequences(
     if loosen_nonzero or affine_compatible:
         fd = None
     nz = sum(1 for t in terms if t != 0)
-    # variance bands (guard against zero/near-zero variance)
-    def _var(vals):
-        vals = [v for v in vals if v is not None]
-        if len(vals) < 2:
-            return None
-        mean = sum(vals) / len(vals)
-        return sum((v - mean) ** 2 for v in vals) / len(vals)
-
-    var_q = _var(terms)
-    diff_var_q = _var([terms[i + 1] - terms[i] for i in range(len(terms) - 1)]) if len(terms) > 1 else None
-    growth_q = growth_rate([t for t in terms if t is not None])
+    var_q = variance(terms) if variance_band else None
+    diff_var_q = variance([b - a for a, b in zip(terms, terms[1:])]) if variance_band else None
+    growth_q = growth_rate(terms) if growth_band else None
     var_min = var_max = None
     diff_var_min = diff_var_max = None
     growth_min = growth_max = None
@@ -320,11 +313,6 @@ def match_subsequence(query: SequenceQuery, db_path) -> List[Match]:
     return match_exact(q, seq_iter)
 
 
-def _db_has_column(conn: sqlite3.Connection, column: str) -> bool:
-    cur = conn.execute("PRAGMA table_info(sequences)")
-    return any(row[1] == column for row in cur.fetchall())
-
-
 def _parse_terms_prefix(terms_text: str | None, n: int | None) -> list[int] | None:
     if n is None:
         return None
@@ -398,10 +386,21 @@ class DBExactMatcher:
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
         self._conn.row_factory = sqlite3.Row
-        self._has_kw = _db_has_column(conn, "keywords")
-        self._has_off = _db_has_column(conn, "offset0")
-        self._has_formula_flag = _db_has_column(conn, "has_formula")
-        self._has_formula_text = _db_has_column(conn, "formula")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sequences)")}
+        self._has_kw = "keywords" in columns
+        self._has_off = "offset0" in columns
+        self._has_formula_flag = "has_formula" in columns
+        self._has_formula_text = "formula" in columns
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(sequences)")}
+        self._prefix_source = "sequences"
+        if "idx_prefix5" in indexes:
+            # ANALYZE can prefer an ID-ordered full scan with a small LIMIT on
+            # crowded prefixes, even when this particular prefix has no rows.
+            self._prefix_source += " INDEXED BY idx_prefix5"
+        self.has_shifted_prefixes = all(
+            f"prefix5_{shift}" in columns and f"idx_prefix5_{shift}" in indexes
+            for shift in range(1, 6)
+        )
 
         select_fields = ["id", "terms", "length", "name"]
         if self._has_formula_text:
@@ -409,7 +408,7 @@ class DBExactMatcher:
         if self._has_kw:
             select_fields.append("keywords")
         if self._has_off:
-            select_fields.extend(["offset0", "offset1"])
+            select_fields.extend(col for col in ("offset0", "offset1") if col in columns)
         if self._has_formula_flag:
             select_fields.append("has_formula")
         self._select = ", ".join(select_fields)
@@ -424,6 +423,7 @@ class DBExactMatcher:
         deadline_s: float | None = None,
         time_fn: Callable[[], float] = time.perf_counter,
         on_match: Callable[[Match], None] | None = None,
+        indexed_only: bool = False,
     ) -> list[Match]:
         qterms = query.terms
         qlen = len(qterms)
@@ -506,7 +506,7 @@ class DBExactMatcher:
         prefix_params.extend([pattern, pattern + ",%"])
 
         prefix_sql = _maybe_limit(
-            f"SELECT {self._select} FROM sequences WHERE " + " AND ".join(prefix_where) + " ORDER BY id"
+            f"SELECT {self._select} FROM {self._prefix_source} WHERE " + " AND ".join(prefix_where) + " ORDER BY id"
         )
         prefix_rows = _run_query(prefix_sql, prefix_params + ([limit] if limit is not None else []))
         for row in prefix_rows:
@@ -522,41 +522,46 @@ class DBExactMatcher:
         if remaining == 0:
             return results[:limit] if limit is not None else results
 
-        # Subsequence matches (exclude ids already returned as prefix)
-        subseq_where: list[str] = [
-            "length >= ?",
-            "instr(',' || terms || ',', ',' || ? || ',') > 0",
-        ]
-        subseq_params: list[object] = [qlen, pattern]
-        prefix_ids = [m.id for m in results if m.match_type == "prefix"]
-        if prefix_ids:
-            placeholders = ",".join("?" for _ in prefix_ids)
-            subseq_where.append(f"id NOT IN ({placeholders})")
-            subseq_params.extend(prefix_ids)
+        position = "instr(',' || terms || ',', ',' || ? || ',') AS match_pos"
+
+        if indexed_only:
+            if self.has_shifted_prefixes and qlen >= 5:
+                for shift in range(1, 6):
+                    col = f"prefix5_{shift}"
+                    sql = (
+                        f"SELECT {self._select}, {position} FROM sequences INDEXED BY idx_{col} "
+                        f"WHERE {col} = ? AND length >= ? AND match_pos > 1 ORDER BY id"
+                    )
+                    with closing(_run_query(sql, [pattern, prefix5, qlen + shift])) as rows:
+                        for row in rows:
+                            if row["terms"].count(",", 0, row["match_pos"] - 1) != shift:
+                                continue
+                            add_match(row, "subsequence", shift, float(qlen) - 0.5)
+                            if limit is not None and len(results) >= limit:
+                                return results
+                    if deadline is not None and time_fn() >= deadline:
+                        break
+            return results
 
         # Python's SQLite iterator steps to the next row before handing over
         # the current one. Give every hit a following marker so scanning the
         # rest of the catalog cannot hide that hit until the next result.
+        # The leading comma gives prefixes position 1; all later first hits
+        # are subsequences. No growing set of IDs/SQL parameters is needed.
         subseq_sql = _maybe_limit(
-            f"SELECT {self._select}, keep_row FROM sequences "
-            "CROSS JOIN (SELECT 1 AS keep_row UNION ALL SELECT 0) WHERE " + " AND ".join(subseq_where)
+            f"SELECT {self._select}, keep_row, {position} "
+            "FROM sequences CROSS JOIN (SELECT 1 AS keep_row UNION ALL SELECT 0) "
+            "WHERE length >= ? AND match_pos > 1"
         )
+        subseq_params: list[object] = [pattern, qlen]
         if remaining is not None:
-            subseq_params2 = subseq_params + [2 * remaining]
-        else:
-            subseq_params2 = subseq_params
-        subseq_rows = _run_query(subseq_sql, subseq_params2)
+            subseq_params.append(2 * remaining)
+        subseq_rows = _run_query(subseq_sql, subseq_params)
         for row in subseq_rows:
             if not row["keep_row"]:
                 continue
-            terms_text = row["terms"] or ""
-            hay = "," + terms_text + ","
-            needle = "," + pattern + ","
-            pos = hay.find(needle)
-            if pos == -1:
-                continue
             # With a leading comma, the number of commas before the match equals the 0-based term offset.
-            offset = hay[:pos].count(",")
+            offset = row["terms"].count(",", 0, row["match_pos"] - 1)
             add_match(row, "subsequence", offset, float(qlen) - 0.5)
 
         results.sort(key=lambda m: (0 if m.match_type == "prefix" else 1, -m.length, m.offset))
@@ -598,7 +603,7 @@ def match_exact_db(
             on_match=on_match,
         )
 
-    with sqlite3.connect(str(Path(db_path))) as conn:
+    with closing(sqlite3.connect(str(Path(db_path)))) as conn:
         return DBExactMatcher(conn).match(
             query,
             limit=limit,

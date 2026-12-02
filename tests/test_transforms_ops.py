@@ -1,9 +1,12 @@
 import random
 
 from oeis_matcher.transforms import (
+    _factor,
     abs_transform,
     alternating_sign_transform,
     euler_ogf_transform,
+    euler_transform,
+    hankel_transform,
     inverse_euler_ogf_transform,
     inverse_binomial_transform,
     ogf_inverse_transform,
@@ -28,6 +31,8 @@ from oeis_matcher.transforms import (
     run_length_decode_transform,
     mobius_transform,
     concat_index_value_transform,
+    j_fraction_transform,
+    s_fraction_transform,
     log_transform,
     exp_transform,
     omega_transform,
@@ -95,6 +100,8 @@ def test_gcd_normalize_transform():
 def test_decimate_transform():
     dec = decimate_transform(2, 0).apply([1, 2, 3, 4, 5])
     assert dec == [1, 3, 5]
+    assert decimate_transform(2, 1).apply([1, 2, 3, 4]) == [2, 4]
+    assert decimate_transform(2, -1).apply([1, 2, 3, 4]) == []
 
 
 def test_cumulative_product_transform():
@@ -112,6 +119,9 @@ def test_digit_sum_transform():
     assert ds == [0, 3, 8]
     ds2 = digit_sum_transform(2).apply([3, 4])
     assert ds2 == [2, 1]
+    assert digit_sum_transform(16).apply([-0xFA, 0xAB]) == [25, 21]
+    assert digit_sum_transform(1).apply([2]) == []
+    assert digit_sum_transform(0).apply([2]) == []
 
 
 def test_reverse_transform():
@@ -159,6 +169,10 @@ def test_concat_index_value_transform():
     concat2 = concat_index_value_transform(2).apply([1, 1, 1])
     # base-2: indices 1,2,3 are "1","10","11" and a_n=1 => 11, 101, 111 (base2 -> 3,5,7 decimal)
     assert concat2 == [3, 5, 7]
+    assert concat_index_value_transform(16).apply([0xA, -0xFF, 0]) == [0x1A, -0x2FF, 0x30]
+    assert concat_index_value_transform(100).apply([99]) == [199]
+    assert concat_index_value_transform(1).apply([1]) == []
+    assert concat_index_value_transform().apply([10**4400]) == [11 * 10**4400]
 
 
 def test_rle_decode_transform():
@@ -168,6 +182,8 @@ def test_rle_decode_transform():
     assert run_length_decode_transform().apply([1, 2, 3]) == []
     # very large expansion should be rejected
     assert run_length_decode_transform().apply([20000, 1]) == []
+    assert run_length_decode_transform(max_len=3).apply([2, 9, 1, 5, 0, 7]) == [9, 9, 5]
+    assert run_length_decode_transform(max_len=3).apply([2, 9, 2, 5]) == []
 
 
 def test_log_and_exp_transforms():
@@ -216,6 +232,23 @@ def test_additional_arithmetic_transforms():
     assert liou == [1, -1, 1, 1, -1]
 
 
+def test_factorization_above_old_trial_cutoff_and_64_bits():
+    prime = 2**89 - 1
+    semiprime = 999_983 * prime
+    assert _factor(semiprime) == {999_983: 1, prime: 1}
+    assert _factor(prime**2) == {prime: 2}
+    assert tau_transform().apply([semiprime, -prime**2]) == [4, 3]
+    assert phi_transform().apply([semiprime]) == [999_982 * (prime - 1)]
+
+
+def test_factorization_never_outputs_a_probable_prime_as_proven():
+    # Smallest simultaneous strong pseudoprime for bases 2..37.
+    n = 318_665_857_834_031_151_167_461
+    factors = _factor(n)
+    assert factors is None or factors == {399_165_290_221: 1, 798_330_580_441: 1}
+    assert omega_transform().apply([(2**61 - 1) * (2**89 - 1)]) == []
+
+
 def test_index_based_transforms():
     seq = [10, 11, 12, 13, 14, 15]
     sq = square_index_transform().apply(seq)
@@ -259,6 +292,38 @@ def test_euler_ogf_transform_and_inverse_roundtrip():
     inv = inverse_euler_ogf_transform().apply(e)
     assert inv == base
     assert inverse_euler_ogf_transform().apply([0, 1, 2, 3]) == []
+
+
+def test_divisor_transform_index_conventions():
+    seq = [19, 2, -1, 4, 5]
+    assert euler_transform().apply(seq) == [19, 2, 0, 14, 20]
+    assert euler_ogf_transform().apply(seq) == euler_ogf_transform().apply([0, *seq[1:]])
+    assert mobius_transform().apply(seq) == [19, -17, -20, 2, -14]
+
+
+def test_hankel_determinants_with_singular_prefixes():
+    hankel = hankel_transform()
+    assert hankel.apply([1, 1, 2, 5, 14, 42, 132]) == [1, 1, 1, 1]
+    assert hankel.apply([0, 1, 0]) == [0, -1]
+    assert hankel.apply([1, 1, 1, 6, 36]) == [1, 0, -25]
+    assert hankel_transform(max_terms=2).apply([1, 1, 2, 5, 14]) == [1, 1]
+    assert hankel.apply([1, 2, 2**2048]) == [1]
+
+
+def test_s_and_j_fraction_coefficients():
+    catalan = [1, 1, 2, 5, 14, 42, 132]
+    assert s_fraction_transform().apply(catalan) == [1] * 6
+    assert j_fraction_transform().apply(catalan) == [1, 2, 2]
+    assert j_fraction_transform("beta").apply(catalan) == [1] * 3
+
+    binomial = [2, 4, 12, 40, 140, 504, 1848]
+    assert s_fraction_transform().apply(binomial) == [2, 1, 1, 1, 1, 1]
+    assert j_fraction_transform().apply(binomial) == [2, 2, 2]
+    assert j_fraction_transform("beta").apply(binomial) == [2, 1, 1]
+    assert s_fraction_transform().apply([1, 2, 4, 8]) == [2, 0]
+    assert s_fraction_transform().apply([1, 2, 2]) == [2, -1]  # Negative c2 is valid.
+    assert s_fraction_transform().apply([1, 0, 1]) == []  # Zero c1 cannot explain x^2.
+    assert j_fraction_transform("beta").apply([1, 2]) == []  # Need x^2 to infer beta.
 
 
 def test_stirling_transform_roundtrips():

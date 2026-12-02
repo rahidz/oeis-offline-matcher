@@ -2,7 +2,6 @@
 
 from fractions import Fraction
 from itertools import islice
-import time
 
 
 def _encode_key(value):
@@ -34,8 +33,9 @@ class SearchCursor:
         self.seen = {_decode_key(key) for key in row.get("seen") or ()}
         self.get_matches = lambda: self.matches
         self.paused = False
+        self.check_limited = False
         self.save = save
-        self.next_save = time.perf_counter() + 2 if save else None
+        self.next_save = None
 
     def seek(self, values, prefix=()):
         depth = len(prefix)
@@ -50,12 +50,18 @@ class SearchCursor:
         if not (len(position) < len(self.resume) and self.resume[:len(position)] == position):
             self.position = position
         self.checks = checks
-        if deadline is not None and time_fn() >= deadline:
+        if deadline is None and self.save is None:
+            return False
+        now = time_fn()
+        if deadline is not None and now >= deadline:
             self.paused = True
             return True
-        if self.next_save is not None and time.perf_counter() >= self.next_save:
-            self.save(self.snapshot())
-            self.next_save = time.perf_counter() + 2
+        if self.save is not None:
+            if self.next_save is None:
+                self.next_save = now + 2
+            elif now >= self.next_save:
+                self.save(self.snapshot())
+                self.next_save = time_fn() + 2
         return False
 
     def snapshot(self):

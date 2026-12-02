@@ -1,13 +1,16 @@
 from pathlib import Path
 
+import pytest
+
+from oeis_matcher.models import SequenceRecord
 from oeis_matcher.oeis_data import (
-    attach_titles,
     attach_keywords,
-    load_names,
+    attach_titles,
     load_keywords,
+    load_names,
     load_stripped,
-    parse_names_line,
     parse_keywords_line,
+    parse_names_line,
     parse_stripped_line,
 )
 
@@ -21,11 +24,24 @@ def test_parse_stripped_line_basic():
     assert rec.length == 5
 
 
-def test_parse_stripped_line_skips_bad_tokens():
-    line = "A123456 1,2,foo,3"
-    rec = parse_stripped_line(line)
+@pytest.mark.parametrize("line", ["A123456 1,2,foo,3", "A123456 ,1,2,,3,"])
+def test_parse_stripped_line_rejects_bad_tokens(line):
+    with pytest.raises(ValueError, match="A123456: invalid stripped term 3"):
+        parse_stripped_line(line)
+
+
+def test_parse_stripped_line_preserves_oversize_decimal():
+    rec = parse_stripped_line("A123456 ,1,-1" + "0" * 5000 + ",3,")
     assert rec is not None
-    assert rec.terms == [1, 2, 3]
+    assert rec.terms == [1, -(10 ** 5000), 3]
+
+
+def test_title_and_keywords_preserve_sequence_fields():
+    rec = SequenceRecord("A123456", [1], 1, offset=(-3, 1), formula="n", has_formula=True, metadata={"k": "v"})
+    enriched, = attach_keywords(attach_titles([rec], {"A123456": "Title"}), {"A123456": ["nonn"]})
+    assert enriched.offset == rec.offset
+    assert enriched.formula == rec.formula
+    assert enriched.has_formula and enriched.metadata == rec.metadata
 
 
 def test_parse_names_line():

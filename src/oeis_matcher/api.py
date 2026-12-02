@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import wraps
+from inspect import signature
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
@@ -7,11 +10,12 @@ from .config import load_config
 from .search import search_catalog as search_catalog
 from .opportunities import research_opportunities as research_opportunities
 from .analysis import AnalysisEvent, AnalysisOptions, attach_candidate_provenance as _attach_candidate_provenance, run_analysis
-from .matcher import match_exact, match_exact_db
+from .matcher import match_exact_db
 from .models import AnalysisResult, Match, SequenceQuery
 from .query import parse_oeis_ids, parse_query
 from .transform_search import search_transform_matches
 from .transforms import default_transforms
+from .presets import PRESETS, _parse_int_list, transform_parameters
 from .candidates import get_candidate_bucket
 from .combination_search import (
     resolve_component_transforms,
@@ -45,7 +49,11 @@ def match_exact_terms(
     exclude_ids: Iterable[str] | str | None = None,
 ) -> List[Match]:
     """
-    Convenience wrapper around match_exact for library use.
+    Search the indexed terms exactly, including subsequences on fallback.
+
+    The legacy `variance_band`, `growth_band`, and `fallback_full_scan` arguments
+    are kept for compatibility. Invariants must not prune exact hits, and the
+    indexed subsequence search already checks the whole catalog.
     """
     cfg = load_config()
     db_path = Path(db_path or cfg["paths"]["db"])
@@ -64,19 +72,8 @@ def match_exact_terms(
     matches = filtered(match_exact_db(query, db_path, limit=search_limit, snippet_len=show_terms))
     if matches or allow_subsequence or not fallback_subsequence:
         return matches
-    # fallback to subsequence search using invariant-filtered candidates first, optionally full scan
-    fallback_query = SequenceQuery(
-        terms=list(terms),
-        min_match_length=min_match_length,
-        allow_subsequence=True,
-    )
-    fmatches = filtered(match_exact_db(fallback_query, db_path, limit=search_limit, snippet_len=show_terms))
-    if fmatches or not fallback_full_scan:
-        return fmatches
-    # final try: full scan
-    from .storage import iter_sequences
-
-    return filtered(match_exact(fallback_query, iter_sequences(db_path), limit=search_limit, snippet_len=show_terms))
+    query = replace(query, allow_subsequence=True)
+    return filtered(match_exact_db(query, db_path, limit=search_limit, snippet_len=show_terms))
 
 
 def search_transforms(
@@ -144,6 +141,20 @@ def search_transforms(
     allow_constant_outputs: bool = False,
     exclude_ids: Iterable[str] | str | None = None,
     on_match: Callable[[Match], None] | None = None,
+    diff_orders: Iterable[int] = (1,),
+    moving_sum_windows: Iterable[int] = (),
+    allow_digit_sum: bool | None = None,
+    allow_cumprod: bool = False,
+    allow_reverse: bool = False,
+    allow_even_odd: bool = False,
+    allow_popcount: bool = False,
+    allow_rle_decode: bool = False,
+    allow_concat: bool = False,
+    allow_index_pow2: bool = False,
+    allow_index_factorial: bool = False,
+    allow_hankel: bool = False,
+    allow_s_fraction: bool = False,
+    allow_j_fraction: bool = False,
     _cursor=None,
     _time_fn=None,
 ) -> List[Match]:
@@ -160,23 +171,23 @@ def search_transforms(
         shift_values=shift_values,
         allow_alt_sign=allow_alt_sign,
         allow_diff=allow_diff,
-        diff_orders=(1,),
+        diff_orders=diff_orders,
         allow_partial_sum=allow_partial_sum,
-        allow_cumprod=False,
+        allow_cumprod=allow_cumprod,
         allow_abs=allow_abs,
         allow_gcd_norm=allow_gcd_norm,
         decimate_params=decimate_params,
-        allow_reverse=False,
-        allow_even_odd=False,
-        moving_sum_windows=(),
-        allow_popcount=False,
-        allow_digit_sum=bool(digit_sum_bases),
+        allow_reverse=allow_reverse,
+        allow_even_odd=allow_even_odd,
+        moving_sum_windows=moving_sum_windows,
+        allow_popcount=allow_popcount,
+        allow_digit_sum=bool(digit_sum_bases) if allow_digit_sum is None else allow_digit_sum,
         digit_sum_bases=digit_sum_bases,
         modulus_values=modulus_values,
         allow_xor_index=allow_xor_index,
         allow_rle=allow_rle,
-        allow_rle_decode=False,
-        allow_concat=False,
+        allow_rle_decode=allow_rle_decode,
+        allow_concat=allow_concat,
         allow_log=allow_log,
         log_bases=log_bases,
         allow_exp=allow_exp,
@@ -211,6 +222,11 @@ def search_transforms(
         allow_index_triangular=allow_index_triangular,
         allow_index_fibonacci=allow_index_fibonacci,
         index_power_values=index_power_values,
+        allow_j_fraction=allow_j_fraction,
+        allow_s_fraction=allow_s_fraction,
+        allow_hankel=allow_hankel,
+        allow_index_factorial=allow_index_factorial,
+        allow_index_pow2=allow_index_pow2,
     )
     return search_transform_matches(
         query,
@@ -379,6 +395,47 @@ def search_three_combinations(
     return _attach_candidate_provenance(matches, bucket.provenance)
 
 
+def _with_analysis_preset(analyze):
+    parameters = signature(analyze).parameters
+    aliases = {
+        "limit": "exact_limit",
+        "tlimit": "transform_limit",
+        "max_depth": "transform_depth",
+        "similar": "similarity",
+        "modclass": "modclass_limit",
+    }
+    integer_lists = {"combo_coeffs", "modclass_moduli"}
+
+    @wraps(analyze)
+    def run(sequence_text, **kwargs):
+        preset = kwargs.get("preset")
+        if preset is None:
+            return analyze(sequence_text, **kwargs)
+        if preset not in PRESETS:
+            raise ValueError(f"Unknown analysis preset: {preset!r}")
+
+        profile = PRESETS[preset]
+        options = {}
+        for key, value in profile.items():
+            target = aliases.get(key, key)
+            if target in parameters:
+                options[target] = _parse_int_list(value) if key in integer_lists else value
+        options["full_transform_scan"] = preset in {"deep", "max"}
+        options["combo_allow_self_reference"] = preset == "max"
+        options["triple_max_shift_back"] = profile.get("combo_max_shift_back", 0)
+        transform_options = transform_parameters(**{key: profile[key] for key in (
+            "scale_values", "beta_values", "shift_values", "decimate", "extra_transforms",
+        )})
+        transform_options.update(min_score=profile["transform_min_score"],
+                                 max_complexity=profile["transform_max_complexity"])
+        options.update(kwargs)
+        options["transform_args"] = {**transform_options, **(kwargs.get("transform_args") or {})}
+        return analyze(sequence_text, **options)
+
+    return run
+
+
+@_with_analysis_preset
 def analyze_sequence(
     sequence_text: str | Sequence[int],
     *,
@@ -467,7 +524,11 @@ def analyze_sequence(
     index_origin: int = 0,
     on_event: Callable[[AnalysisEvent], None] | None = None,
 ) -> Dict[str, object] | AnalysisResult:
-    """Run the shared exact/transform/similarity/combination analysis pipeline."""
+    """Run the shared analysis pipeline.
+
+    A named preset supplies CLI defaults; explicit arguments override them.
+    Without a preset, the library's lighter defaults apply.
+    """
     cfg = load_config()
     db_path = Path(db_path or cfg["paths"]["db"])
     query = (
@@ -476,7 +537,7 @@ def analyze_sequence(
         else SequenceQuery(list(sequence_text), min_match_length, allow_subsequence)
     )
     snippet_len = show_terms if show_terms is not None else min(len(query.terms), 20)
-    transform_options = dict(transform_args or {})
+    transform_options = {"variance_band": variance_band, "growth_band": growth_band, **(transform_args or {})}
     normalized_exclude_ids = tuple(parse_oeis_ids(exclude_ids))
 
     def run_transforms(max_time, callback, cursor, time_fn) -> list[Match]:

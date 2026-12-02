@@ -10,10 +10,12 @@ from hashlib import blake2b
 from math import gcd
 from pathlib import Path
 
+from .decimal_terms import format_decimal, parse_decimal
 from .evidence import exact_evidence
 
 SIGNATURE_LENGTHS = (5, 8, 16)
-MAX_SHIFT = 5
+SHALLOW_MAX_SHIFT = 5
+MAX_SHIFT = 24
 
 
 def affine_key(terms: Sequence[int]) -> tuple[int, ...] | None:
@@ -33,20 +35,29 @@ def _signature(terms: Sequence[int]) -> bytes | None:
         return None
     # A fixed-width routing key keeps the index compact even for huge integers.
     # Lookups verify every term exactly and do not trust digest equality.
-    return blake2b(str(key).encode("ascii"), digest_size=16).digest()
+    try:
+        encoded = str(key)
+    except ValueError:
+        encoded = "(" + ", ".join(map(format_decimal, key)) + ")"
+    return blake2b(encoded.encode("ascii"), digest_size=16).digest()
 
 
 def _index_rows(conn: sqlite3.Connection) -> Iterator[tuple[bytes, int, str]]:
-    max_terms = MAX_SHIFT + max(SIGNATURE_LENGTHS)
+    short = SIGNATURE_LENGTHS[0]
+    max_terms = max(MAX_SHIFT + short, SHALLOW_MAX_SHIFT + max(SIGNATURE_LENGTHS))
     for seq_id, raw in conn.execute("SELECT id, terms FROM sequences"):
-        terms = [int(t) for t in raw.split(",", max_terms)[:max_terms] if t]
-        for shift in range(MAX_SHIFT + 1):
-            for width in SIGNATURE_LENGTHS:
+        parts = raw.rstrip(",").split(",", max_terms)[:max_terms]
+        if not all(parts):
+            continue
+        terms = list(map(parse_decimal, parts))
+        for shift in range(min(MAX_SHIFT + 1, len(terms) - short + 1)):
+            shallow = shift <= SHALLOW_MAX_SHIFT
+            for width in SIGNATURE_LENGTHS if shallow else (short,):
                 if shift + width > len(terms):
                     break
                 signature = _signature(terms[shift:shift + width])
                 if signature is not None:
-                    yield signature, shift, seq_id
+                    yield signature if shallow else signature[:8], shift, seq_id
 
 
 def _enable_index(conn: sqlite3.Connection) -> None:
@@ -104,7 +115,12 @@ def build_affine_index(db_path: str | Path) -> dict:
 
 
 def _number(value: Fraction) -> int | str:
-    return value.numerator if value.denominator == 1 else str(value)
+    return value.numerator if value.denominator == 1 else _fraction_text(value)
+
+
+def _fraction_text(value: Fraction) -> str:
+    numerator = format_decimal(value.numerator)
+    return numerator if value.denominator == 1 else f"{numerator}/{format_decimal(value.denominator)}"
 
 
 def _expression(seq_id: str, shift: int, scale: Fraction, intercept: Fraction) -> str:
@@ -112,11 +128,37 @@ def _expression(seq_id: str, shift: int, scale: Fraction, intercept: Fraction) -
     if scale == -1:
         source = "-" + source
     elif scale != 1:
-        coeff = str(scale) if scale.denominator == 1 else f"({scale})"
+        coeff = _fraction_text(scale)
+        if scale.denominator != 1:
+            coeff = f"({coeff})"
         source = f"{coeff}*{source}"
     if intercept:
-        source += f" {'+' if intercept > 0 else '-'} {abs(intercept)}"
+        source += f" {'+' if intercept > 0 else '-'} {_fraction_text(abs(intercept))}"
     return source
+
+
+def _search_windows(conn: sqlite3.Connection, query: list[int], pivot: int):
+    short = SIGNATURE_LENGTHS[0]
+    wide = max(w for w in SIGNATURE_LENGTHS if w <= len(query))
+    next_shift = 0
+    for width, min_pos, max_pos in ((wide, 0, SHALLOW_MAX_SHIFT), (short, SHALLOW_MAX_SHIFT + 1, MAX_SHIFT)):
+        # Advance the lookup window just far enough to catch a leading plateau.
+        # Its checked position differs from the start of the full match.
+        start = max(0, pivot - width + 1)
+        first_pos = max(min_pos, start + next_shift)
+        if first_pos > max_pos:
+            continue
+        signature = _signature(query[start:start + width])
+        if min_pos:
+            signature = signature[:8]
+        for seq_id, name, raw, pos in conn.execute("""
+            SELECT s.id, s.name, s.terms, a.shift
+            FROM affine_signatures a CROSS JOIN sequences s ON s.id = a.id
+            WHERE a.signature = ? AND a.shift BETWEEN ? AND ? AND s.length >= ? + a.shift
+            ORDER BY a.shift, a.id
+            """, (signature, first_pos, max_pos, len(query) - start)):
+            yield seq_id, name, raw, pos - start, width, start
+        next_shift = max_pos - start + 1
 
 
 def search_affine(
@@ -135,12 +177,10 @@ def search_affine(
     size = len(query)
     if size != len(query_terms) or size < SIGNATURE_LENGTHS[0] or limit <= 0:
         return []
-    width = max(w for w in SIGNATURE_LENGTHS if w <= size)
-    signature = _signature(query[:width])
-    if signature is None or (deadline is not None and time_fn() >= deadline):
+    pivot = next((i for i in range(1, size) if query[i] != query[0]), None)
+    if pivot is None or (deadline is not None and time_fn() >= deadline):
         return []
-    pivot = next(i for i in range(1, width) if query[i] != query[0])
-    excluded = set(exclude_ids)
+    excluded = {sid.upper() for sid in exclude_ids}
     path = Path(db_path).resolve()
     if not require_index and not path.is_file():
         return []
@@ -157,19 +197,17 @@ def search_affine(
                 if require_index:
                     raise ValueError("affine index unavailable; run oeis affine-index for this database")
                 return []
-            for seq_id, name, raw, shift in conn.execute("""
-                SELECT s.id, s.name, s.terms, a.shift
-                FROM affine_signatures a CROSS JOIN sequences s ON s.id = a.id
-                WHERE a.signature = ?
-                ORDER BY a.shift, a.id
-                """, (signature,)):
+            for seq_id, name, raw, shift, width, start in _search_windows(conn, query, pivot):
                 if deadline is not None and time_fn() >= deadline:
                     break
                 if seq_id in excluded:
                     continue
                 end = shift + size
-                source = [int(t) for t in raw.split(",", end)[shift:end]]
-                if len(source) != size or source[pivot] == source[0]:
+                parts = raw.split(",", end)[shift:end]
+                if len(parts) != size or not all(parts):
+                    continue
+                source = list(map(parse_decimal, parts))
+                if source[pivot] == source[0]:
                     continue
                 scale = Fraction(query[pivot] - query[0], source[pivot] - source[0])
                 num, den = scale.numerator, scale.denominator
@@ -183,6 +221,7 @@ def search_affine(
                     "id": seq_id, "name": name, "shift": shift, "length": size,
                     "scale": _number(scale), "intercept": _number(intercept),
                     "signature_length": width, "expression": _expression(seq_id, shift, scale, intercept),
+                    **({"signature_start": start} if start else {}),
                     "evidence": {
                         **exact_evidence(size, size),
                         "fit_terms": width, "holdout_terms": size - width, "holdout_matched": size - width,

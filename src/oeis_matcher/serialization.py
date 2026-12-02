@@ -12,7 +12,7 @@ SCHEMA_VERSION = 1
 def format_coefficient(value) -> str:
     if isinstance(value, Fraction) and value.denominator != 1:
         return f"{value.numerator}/{value.denominator}"
-    if isinstance(value, (int, float)) and float(value).is_integer():
+    if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)
 
@@ -32,6 +32,8 @@ def match_to_dict(match: Match, *, show_formula: bool = True) -> dict:
 
 def combination_to_dict(match: CombinationMatch) -> dict:
     row = asdict(match)
+    if match.operator is None:
+        row.pop("operator")
     row["ids"] = list(match.ids)
     row["names"] = list(match.names)
     row["coeffs"] = [format_coefficient(c) for c in match.coeffs]

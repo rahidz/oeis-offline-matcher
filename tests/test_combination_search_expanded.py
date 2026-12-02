@@ -225,3 +225,22 @@ def test_expanded_pointwise_mul_search_finds_shifted_product(tmp_path: Path):
         exclude_ids={"A100000"},
     )
     assert not excluded
+
+
+def test_expanded_pair_rejects_truncated_anchor_across_all_coefficients(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    stripped = tmp_path / "stripped.txt"
+    db = tmp_path / "oeis.db"
+    stripped.write_text(
+        "A100000 1,2,3,4,5,6\n"
+        "A200000 -4,-9,-14,-19,-24,-99\n"
+        "A300000 4,9,14,19,24,104\n"
+    )
+    build_index(stripped, None, None, db)
+    # Leave prefix/length metadata intact but simulate inconsistent row terms.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE sequences SET terms = '1,2,3,4,5' WHERE id = 'A100000'")
+    hits = search_two_sequence_combinations_expanded(parse_query("3,7,11,15,19,99"), db, coeffs=(-1, 1))
+    assert all("A100000" not in hit.ids for hit in hits)

@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import subprocess
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from .file_io import publication_lock, staged_path
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -58,10 +60,10 @@ def file_marker(path: Path | None) -> dict[str, Any]:
     if path is None:
         return marker
     p = Path(path)
-    marker["path"] = str(p)
-    if not p.exists():
+    try:
+        st = p.stat()
+    except FileNotFoundError:
         return marker
-    st = p.stat()
     marker.update(
         {
             "exists": True,
@@ -85,6 +87,7 @@ def repo_marker(path: Path | None) -> dict[str, Any]:
             text=True,
             capture_output=True,
             check=False,
+            timeout=5,
         )
         if proc.returncode == 0:
             marker["head"] = proc.stdout.strip()
@@ -109,9 +112,22 @@ def read_metadata(metadata_path: Path) -> dict[str, Any]:
 def write_metadata(metadata_path: Path, payload: dict[str, Any]) -> None:
     path = Path(metadata_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(path) + ".tmp")
-    tmp.write_text(json.dumps(_json_safe(payload), indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    with staged_path(path) as tmp:
+        tmp.write_text(json.dumps(_json_safe(payload), indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+
+
+@contextmanager
+def _edit_metadata(path: Path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with publication_lock(path):
+        try:
+            payload = read_metadata(path)
+        except RuntimeError:
+            payload = {}
+        yield payload
+        write_metadata(path, payload)
 
 
 def update_sync_metadata(
@@ -128,11 +144,6 @@ def update_sync_metadata(
     sync_stats: dict[str, Any],
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    try:
-        payload = read_metadata(metadata_path)
-    except RuntimeError:
-        payload = {}
-
     ts = _to_iso_utc(_utc_now(now))
     statuses = {
         str(result.get("status") or "")
@@ -140,10 +151,7 @@ def update_sync_metadata(
         if isinstance(result, dict)
     }
     content_updated = bool(statuses - {"", "skipped"})
-    payload["schema_version"] = 1
-    if content_updated:
-        payload["last_sync_utc"] = ts
-    payload["sync"] = {
+    sync = {
         "timestamp_utc": ts,
         "content_updated": content_updated,
         "sources": {
@@ -160,7 +168,11 @@ def update_sync_metadata(
         },
         "results": _json_safe(sync_stats),
     }
-    write_metadata(metadata_path, payload)
+    with _edit_metadata(metadata_path) as payload:
+        payload["schema_version"] = 1
+        if content_updated:
+            payload["last_sync_utc"] = ts
+        payload["sync"] = sync
     return payload
 
 
@@ -175,30 +187,24 @@ def update_build_metadata(
     build_stats: dict[str, Any],
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    try:
-        payload = read_metadata(metadata_path)
-    except RuntimeError:
-        payload = {}
-
     ts = _to_iso_utc(_utc_now(now))
-    payload.update(
-        {
-            "schema_version": 1,
-            "last_build_utc": ts,
-            "build": {
-                "timestamp_utc": ts,
-                "max_terms": int(max_terms) if max_terms is not None else None,
-                "sources": {
-                    "stripped": file_marker(stripped_path),
-                    "names": file_marker(names_path),
-                    "keywords": file_marker(keywords_path),
-                },
-                "db": file_marker(db_path),
-                "results": _json_safe(build_stats),
+    build = {
+        "schema_version": 1,
+        "last_build_utc": ts,
+        "build": {
+            "timestamp_utc": ts,
+            "max_terms": int(max_terms) if max_terms is not None else None,
+            "sources": {
+                "stripped": file_marker(stripped_path),
+                "names": file_marker(names_path),
+                "keywords": file_marker(keywords_path),
             },
-        }
-    )
-    write_metadata(metadata_path, payload)
+            "db": file_marker(db_path),
+            "results": _json_safe(build_stats),
+        },
+    }
+    with _edit_metadata(metadata_path) as payload:
+        payload.update(build)
     return payload
 
 

@@ -8,40 +8,23 @@ import oeis_matcher.build_index as build_index_module
 from oeis_matcher.build_index import build_index
 from oeis_matcher.matcher import match_exact
 from oeis_matcher.query import parse_query
-from oeis_matcher.storage import iter_sequences
+from oeis_matcher.storage import (
+    get_sequence_by_id,
+    get_sequences_by_ids,
+    invariant_stats,
+    iter_sequences,
+    iter_sequences_by_prefix,
+    iter_sequences_filtered,
+)
 
 
 def _make_sample_raw(tmp_path: Path):
     stripped = tmp_path / "stripped.txt"
     names = tmp_path / "names.txt"
     keywords = tmp_path / "keywords.txt"
-    stripped.write_text(
-        "\n".join(
-            [
-                "A000045 0,1,1,2,3,5,8,13",
-                "A000010 1,1,2,2,4,2,6,4",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    names.write_text(
-        "\n".join(
-            [
-                "A000045 Fibonacci numbers",
-                "A000010 Euler totient",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    keywords.write_text(
-        "\n".join(
-            [
-                "A000045 nonn,easy",
-                "A000010 easy",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    stripped.write_text("A000045 0,1,1,2,3,5,8,13\nA000010 1,1,2,2,4,2,6,4", encoding="utf-8")
+    names.write_text("A000045 Fibonacci numbers\nA000010 Euler totient", encoding="utf-8")
+    keywords.write_text("A000045 nonn,easy\nA000010 easy", encoding="utf-8")
     return stripped, names, keywords
 
 
@@ -142,3 +125,52 @@ def test_match_prefix_and_subsequence(tmp_path: Path):
     query2 = parse_query("2,3,5", allow_subsequence=True)
     matches2 = match_exact(query2, iter_sequences(db))
     assert any(m.id == "A000045" and m.match_type == "subsequence" and m.offset == 3 for m in matches2)
+
+
+
+def test_nullable_offsets_and_wide_terms_roundtrip(tmp_path):
+    stripped = tmp_path / "stripped.txt"
+    db = tmp_path / "catalog.db"
+    stripped.write_text("A000001 ,1,-1" + "0" * 5000 + ",3,\n")
+    build_index(stripped, None, None, db)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE sequences SET offset0=-5, offset1=NULL WHERE id='A000001'")
+    expected_terms = [1, -(10 ** 5000), 3]
+    by_id = get_sequences_by_ids(db, ["A000001", "A000001", "A000002"])
+    assert list(by_id) == ["A000001"]
+    for record in [
+        *iter_sequences(db),
+        *iter_sequences_filtered(db),
+        *iter_sequences_by_prefix(db, [1]),
+        get_sequence_by_id(db, "A000001"),
+        by_id["A000001"],
+    ]:
+        assert record.offset == (-5, None)
+        assert record.terms == expected_terms
+
+
+def test_index_is_analyzed_and_does_not_require_wal_sidecars(tmp_path):
+    stripped, names, keywords = _make_sample_raw(tmp_path)
+    db = tmp_path / "oeis.db"
+    build_index(stripped, names, keywords, db)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        analyzed = {index for (index,) in conn.execute("SELECT idx FROM sqlite_stat1")}
+        assert {"idx_prefix5", "idx_sign_id", "idx_first_diff_id"} <= analyzed
+        assert not {"idx_sign", "idx_first_diff"} & analyzed
+    assert not db.with_name(db.name + "-wal").exists()
+
+
+def test_invariant_stats_invalidates_on_creation_wal_write_and_replacement(tmp_path):
+    stripped, names, keywords = _make_sample_raw(tmp_path)
+    db = tmp_path / "oeis.db"
+    assert invariant_stats(db)["total"] == 0
+    build_index(stripped, names, keywords, db)
+    assert invariant_stats(db)["total"] == 2
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        with conn:
+            conn.execute("DELETE FROM sequences WHERE id='A000045'")
+        assert invariant_stats(db)["total"] == 1
+    build_index(stripped, names, keywords, db)
+    assert invariant_stats(db)["total"] == 2

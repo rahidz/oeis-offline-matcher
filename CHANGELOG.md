@@ -15,7 +15,9 @@
 ### Changed
 
 - Exhaustive analysis reserves time for expanded pairs and can resume interrupted searches within supported stages.
-- Fixed SymPy closed-form discovery's substitution symbol and one-based indexing.
+- Replaced the SymPy discovery path with exact recurrence and polynomial guessing. Added bounded algebraic OGF, Hankel, continued-fraction, indexed Cauchy, and wider affine search.
+- Fixed checkpoint resume, combination verification, explicit preset overrides, and Analyze finalization on timeout. Older Analyze checkpoints restart rather than reusing potentially incorrect positions.
+- Refresh now rebuilds catalog rankings and full-text search from the local mirror. Workbench jobs use configured paths and sources, validate browser requests, and show current Analyze stages.
 
 - The local browser UI now defaults to port `8766` to avoid a local service collision.
 

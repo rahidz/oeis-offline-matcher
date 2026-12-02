@@ -9,6 +9,7 @@ from .discovery import discover_candidate_ids
 from .matcher import candidate_sequences
 from .models import SequenceQuery, SequenceRecord
 from .ranking import rank_candidates_for_query
+from .storage import get_sequences_by_ids
 
 
 @dataclass(frozen=True)
@@ -141,7 +142,7 @@ def get_candidate_bucket(
         "unknown": list(provider_unknown),
         "widen_prefilter": bool(widen_prefilter),
     }
-    if deadline_s is not None and time_fn() >= deadline_s:
+    if max_records == 0 or (deadline_s is not None and time_fn() >= deadline_s):
         return CandidateBucket(
             exact_ids=[],
             transform_ids=[],
@@ -172,14 +173,8 @@ def get_candidate_bucket(
         "A000012",  # all ones
         "A000004",  # all zeros
     ]
-    seed_records: list[SequenceRecord] = []
-    if "seed" in provider_order:
-        from .storage import get_sequence_by_id
-
-        for sid in seed_ids:
-            rec = get_sequence_by_id(db_path, sid)
-            if rec:
-                seed_records.append(rec)
+    seeds = get_sequences_by_ids(db_path, seed_ids) if "seed" in provider_order else {}
+    seed_records = [seeds[sid] for sid in seed_ids if sid in seeds]
 
     def _collect_records(
         *,
@@ -189,6 +184,8 @@ def get_candidate_bucket(
         limit: int | None = None,
     ) -> list[SequenceRecord]:
         records: list[SequenceRecord] = []
+        if cap is not None and cap <= 0:
+            return records
         for rec in candidate_sequences(
             db_path,
             query,
@@ -279,7 +276,9 @@ def get_candidate_bucket(
             id_set[c.record.id] = c.record
         _mark(c.record.id, "similarity")
 
-    if "discovery" in provider_order and enable_discovery and (deadline_s is None or time_fn() < deadline_s):
+    if ("discovery" in provider_order and enable_discovery
+            and all(t is not None for t in query.terms)
+            and (deadline_s is None or time_fn() < deadline_s)):
         if discovery_max_time_s is not None:
             try:
                 disc_cap = float(discovery_max_time_s)
@@ -304,29 +303,19 @@ def get_candidate_bucket(
         )
         discovery_ids = list(discovery.ids)
         discovery_diag = discovery.diagnostics
-        from .storage import get_sequence_by_id
-
+        discovered_records = get_sequences_by_ids(db_path, [sid for sid in discovery_ids if sid not in id_set])
         for sid in discovery_ids:
-            rec = get_sequence_by_id(db_path, sid)
-            if rec is not None and sid not in id_set:
+            if rec := discovered_records.get(sid):
                 id_set[sid] = rec
             for reason in discovery.provenance.get(sid, []):
                 _mark(sid, reason)
 
-    records_by_id: dict[str, SequenceRecord] = dict(id_set)
+    records_by_id: dict[str, SequenceRecord] = id_set
     bucket_records = list(records_by_id.values())
 
     def _length_score(rec: SequenceRecord) -> tuple[int, str]:
         return (abs(rec.length - qlen), rec.id)
 
-    # When trimming to a bounded bucket, keep a mix of:
-    # - stable "seed" building blocks,
-    # - a slice of invariant-filtered candidates (exact-ish),
-    # - similarity-ranked candidates.
-    #
-    # Rationale:
-    # Similarity alone can miss useful components (e.g., shifted Fibonacci inside a
-    # Lucas identity). Exact/invariant candidates help keep those around.
     if max_records is not None:
         max_records = int(max_records)
         selected: list[SequenceRecord] = []
@@ -341,12 +330,16 @@ def get_candidate_bucket(
             selected.append(rec)
             selected_ids.add(seq_id)
 
-        # 1) Seeds first (if present in this DB and provider enabled)
-        if "seed" in provider_order:
-            for sid in seed_ids:
-                _add(sid)
-                if len(selected) >= max_records:
-                    break
+        # Reserve a small share for non-seed discoveries before exact/similarity
+        # can consume the cap. Reuse all unclaimed slots for the other providers.
+        discovered = [sid for sid in discovery_ids if sid in records_by_id and sid not in seeds]
+        already_sourced = set(exact_ids) | set(sim_ids)
+        discovered.sort(key=already_sourced.__contains__)
+        reserved = min(len(discovered), max(1, max_records // 4))
+        for rec in seed_records[:max(0, max_records - reserved)]:
+            _add(rec.id)
+        for sid in discovered[:reserved]:
+            _add(sid)
 
         if len(selected) < max_records:
             rem = max_records - len(selected)
@@ -361,7 +354,7 @@ def get_candidate_bucket(
                 exact_budget = 0
                 sim_budget = rem
 
-            # 2) Invariant-filtered candidates (stable)
+            # Invariant-filtered candidates (stable)
             exact_added = 0
             for sid in exact_ids:
                 if exact_added >= exact_budget:
@@ -372,7 +365,7 @@ def get_candidate_bucket(
                 if len(selected) >= max_records:
                     break
 
-            # 3) Similarity-ranked candidates (query-specific)
+            # Similarity-ranked candidates (query-specific)
             sim_added = 0
             for sid in sim_ids:
                 if sim_added >= sim_budget:
@@ -383,7 +376,7 @@ def get_candidate_bucket(
                 if len(selected) >= max_records:
                     break
 
-            # 4) Fill remaining slots by length closeness, then id for determinism.
+            # Fill remaining slots by length closeness, then id for determinism.
             if len(selected) < max_records:
                 remaining = [r for r in bucket_records if r.id not in selected_ids]
                 remaining.sort(key=_length_score)
@@ -413,11 +406,12 @@ def get_candidate_bucket(
                 continue
             bucket_records.append(rec)
             id_set[rec.id] = rec
+            chosen_ids.add(rec.id)
             _mark(rec.id, "expanded")
             if len(bucket_records) >= max_records:
                 break
 
-    provenance = {sid: rs for sid, rs in provenance.items() if sid in {r.id for r in bucket_records}}
+    provenance = {sid: rs for sid, rs in provenance.items() if sid in chosen_ids}
     return CandidateBucket(
         exact_ids=exact_ids,
         transform_ids=transform_ids,

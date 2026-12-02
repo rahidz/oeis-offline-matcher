@@ -2,17 +2,22 @@
 
 from collections.abc import Callable, Collection, Iterable, Sequence
 from fractions import Fraction
+from itertools import islice
 from math import comb, gcd, lcm
 
 from .quasipolynomial import MIN_HOLDOUT, detect_quasipolynomial
+from .recurrences import constant_recurrence
 
 MAX_RATIO_DEGREE = 3
-MAX_RECURRENCE_ORDER = 4
-MAX_COEFFICIENT_DEGREE = 2
+MAX_HOLONOMIC_ORDER = 6
+MAX_COEFFICIENT_DEGREE = 3
+MAX_OGF_POWER = 3
+MAX_OGF_DEGREE = 2
 MAX_INITIAL_EXCEPTIONS = 8
 MAX_PREDICTIONS = 64
 MAX_TERM_BITS = 4096
 MAX_COEFFICIENT_BITS = 256
+_PRIME = 2**61 - 1
 
 
 class _Cancelled(Exception):
@@ -24,10 +29,34 @@ def _primitive(row: list[int]) -> list[int]:
     return [x // divisor for x in row] if divisor > 1 else row
 
 
-def _kernel(rows: Iterable[list[int]], size: int, check: Callable[[], None]) -> list[int] | None:
-    """Find a unique candidate up to scale; the caller checks remaining rows."""
+def _full_rank_mod_prime(rows: Iterable[list[int]], size: int, check: Callable[[], None]) -> bool:
     basis: dict[int, list[int]] = {}
     for row in rows:
+        check()
+        row = [value % _PRIME for value in row]
+        for k, pivot in sorted(basis.items()):
+            if factor := row[k]:
+                row[k:] = [(a - factor * b) % _PRIME for a, b in zip(row[k:], pivot[k:])]
+        col = next((i for i, value in enumerate(row) if value), None)
+        if col is not None:
+            if len(basis) == size - 1:
+                return True
+            inverse = pow(row[col], -1, _PRIME)
+            basis[col] = [(inverse * value) % _PRIME for value in row]
+    return False
+
+
+def _kernel(
+    rows: Callable[[], Iterable[list[int]]], size: int, check: Callable[[], None],
+    *, required_rows: int | None = None,
+) -> list[int] | None:
+    """Find a unique candidate up to scale; the caller checks remaining rows."""
+    # A full-rank minor mod p proves full rank over Q. Lower modular rank
+    # cannot rule out an exact model (the prime might divide a minor).
+    if _full_rank_mod_prime(islice(rows(), required_rows), size, check):
+        return None
+    basis: dict[int, list[int]] = {}
+    for row in rows():
         check()
         row = _primitive(row)
         for k, pivot in sorted(basis.items()):
@@ -71,31 +100,49 @@ def _recurrence_next(coefficients: list[list[int]], n: int, previous: list[int])
 
 def _find_recurrence(
     train: list[int], origin: int, ratio: bool, check: Callable[[], None]
-) -> list[list[int]] | None:
+) -> tuple[list[list[int]], int] | None:
+    constant = None
     if ratio:
         shapes = [(p + 1, q + 1) for p in range(MAX_RATIO_DEGREE + 1) for q in range(MAX_RATIO_DEGREE + 1)]
     else:
         # The ratio family covers order one.
+        candidate = constant_recurrence(train, check)
+        if candidate and len(candidate) > 2 and all(abs(c).bit_length() <= MAX_COEFFICIENT_BITS for c in candidate):
+            constant = candidate
         shapes = [
             (d + 1,) * (order + 1)
-            for order in range(2, MAX_RECURRENCE_ORDER + 1)
-            for d in range(MAX_COEFFICIENT_DEGREE + 1)
+            for order in range(2, MAX_HOLONOMIC_ORDER + 1)
+            for d in range(1, MAX_COEFFICIENT_DEGREE + 1)
         ]
+        if constant:
+            shapes.append((1,) * len(constant))
+    best = None
     for shape in sorted(shapes, key=lambda s: (sum(s), len(s), max(s), s)):
         check()
+        if constant and max(shape) == 1:
+            return [[c] for c in constant], 0
         order = len(shape) - 1
         size = sum(shape)
-        if len(train) - order < size - 1:
+        row_count = len(train) - order
+        if row_count < size - 1:
             continue
-        rows = (
-            [
-                train[i + shift] * (origin + i) ** degree
-                for shift, width in enumerate(shape)
-                for degree in range(width)
-            ]
-            for i in range(len(train) - order)
-        )
-        candidate = _kernel(rows, size, check)
+        # An eventual recurrence must retain at least one training check
+        # beyond the rows needed to determine its coefficients. Work from
+        # the end so one kernel handles all permitted initial skips.
+        max_skip = max(0, min(MAX_INITIAL_EXCEPTIONS, row_count - size))
+        if best is not None:
+            max_skip = min(max_skip, best[1] - 1)
+
+        def rows():
+            for i in range(row_count - 1, -1, -1):
+                powers = [(origin + i) ** degree for degree in range(max(shape))]
+                yield [
+                    train[i + shift] * power
+                    for shift, width in enumerate(shape)
+                    for power in powers[:width]
+                ]
+
+        candidate = _kernel(rows, size, check, required_rows=row_count - max_skip)
         if candidate is None or any(abs(c).bit_length() > MAX_COEFFICIENT_BITS for c in candidate):
             continue
         polynomials = []
@@ -108,13 +155,16 @@ def _find_recurrence(
             offset += width
         if not any(polynomials[-1]) or (not ratio and not any(polynomials[0])):
             continue
-        for i in range(len(train) - order):
+        for i in range(row_count - 1, -1, -1):
             check()
-            if _recurrence_next(polynomials, origin + i, train[i:i + order]) != train[i + order]:
+            if sum(_polynomial_value(poly, origin + i) * train[i + shift]
+                   for shift, poly in enumerate(polynomials)):
+                if i < max_skip:
+                    best = polynomials, i + 1
                 break
         else:
-            return polynomials
-    return None
+            return polynomials, 0
+    return best
 
 
 def _signed_sum(terms: Iterable[tuple[bool, str]]) -> str:
@@ -125,28 +175,40 @@ def _signed_sum(terms: Iterable[tuple[bool, str]]) -> str:
     return "".join(pieces) or "0"
 
 
-def _multiple(coefficients: list[int], shift: int) -> str:
-    argument = f"n + {shift}" if shift else "n"
-    term = f"a({argument})"
-    if coefficients in ([0], [1], [-1]):
-        return {0: "0", 1: term, -1: f"-{term}"}[coefficients[0]]
+def _polynomial_text(coefficients: list[int], variable: str) -> str:
     terms = []
     for power, coefficient in reversed(list(enumerate(coefficients))):
         if not coefficient:
             continue
         magnitude = abs(coefficient)
-        basis = "" if power == 0 else "n" if power == 1 else f"n^{power}"
+        basis = "" if power == 0 else variable if power == 1 else f"{variable}^{power}"
         factor = str(magnitude) if not basis else basis if magnitude == 1 else f"{magnitude}*{basis}"
         terms.append((coefficient < 0, factor))
-    polynomial = _signed_sum(terms)
+    return _signed_sum(terms)
+
+
+def _multiple(coefficients: list[int], shift: int) -> str:
+    argument = f"n + {shift}" if shift else "n"
+    term = f"a({argument})"
+    if coefficients in ([0], [1], [-1]):
+        return {0: "0", 1: term, -1: f"-{term}"}[coefficients[0]]
+    polynomial = _polynomial_text(coefficients, "n")
     if len(coefficients) > 1 or polynomial.startswith("-"):
         polynomial = f"({polynomial})"
     return f"{polynomial}*{term}"
 
 
-def _recurrence_model(coefficients: list[list[int]], train: list[int], origin: int, ratio: bool) -> tuple[dict, Callable]:
+def _recurrence_model(
+    coefficients: list[list[int]], skip: int, train: list[int], origin: int, ratio: bool, check: Callable[[], None],
+) -> tuple[dict, Callable]:
     order = len(coefficients) - 1
-    model = {"order": order, "seeds": train[:order], "start_index": origin}
+    seed_end = skip + order
+    if len(coefficients[-1]) > 1:
+        for i in range(skip, len(train) - order):
+            check()
+            if not _polynomial_value(coefficients[-1], origin + i):
+                seed_end = i + order + 1
+    model = {"order": order, "seeds": train[skip:seed_end], "start_index": origin + skip}
     if ratio:
         p = [-c for c in coefficients[0]]
         q = coefficients[1]
@@ -171,6 +233,89 @@ def _recurrence_model(coefficients: list[list[int]], train: list[int], origin: i
         return _recurrence_next(coefficients, origin + len(values) - order, values[-order:])
 
     return model, predict
+
+
+def _algebraic_model(train: list[int], origin: int, check: Callable[[], None]) -> tuple[dict, Callable] | None:
+    """Fit a regular branch of sum(P_k(x)*A(x)^k) = 0, with A(0) = train[0]."""
+    shapes = sorted(
+        ((power + 1, degree + 1) for power in range(2, MAX_OGF_POWER + 1)
+         for degree in range(1, MAX_OGF_DEGREE + 1)),
+        key=lambda s: (s[0] * s[1], s),
+    )
+    if len(train) < shapes[0][0] * shapes[0][1] - 1:
+        return None
+    powers: list[list[int]] = [[1], *([] for _ in range(MAX_OGF_POWER))]
+
+    def append(value: int) -> None:
+        powers[1].append(value)
+        for power in range(2, len(powers)):
+            powers[power].append(sum(a * b for a, b in zip(powers[1], reversed(powers[power - 1]))))
+
+    def coefficient(power: int, index: int) -> int:
+        return powers[power][index] if 0 <= index < len(powers[power]) else 0
+
+    for height, width in shapes:
+        size = height * width
+        if len(train) < size - 1:
+            continue
+
+        def rows():
+            for i, value in enumerate(train):
+                if len(powers[1]) == i:
+                    check()
+                    append(value)
+                yield [coefficient(k, i - d) for k in range(height) for d in range(width)]
+
+        candidate = _kernel(rows, size, check)
+        if candidate is None or any(abs(c).bit_length() > MAX_COEFFICIENT_BITS for c in candidate):
+            continue
+        if not any(candidate[-width:]):
+            continue
+        for row in rows():
+            check()
+            if sum(x * y for x, y in zip(candidate, row)):
+                break
+        else:
+            # For n > 0 the coefficient at x^n depends linearly on a_n; its
+            # multiplier is the implicit derivative at x=0 and A=A(0).
+            lead = sum(k * candidate[k * width] * train[0] ** (k - 1) for k in range(1, height))
+            if lead:
+                break
+    else:
+        return None
+
+    polynomials = [candidate[k:k + width] for k in range(0, size, width)]
+    terms = []
+    for power, poly in reversed(list(enumerate(polynomials))):
+        if not any(poly):
+            continue
+        negative = next(c for c in reversed(poly) if c) < 0
+        absolute = [-c for c in poly] if negative else poly
+        text = _polynomial_text(absolute, "x")
+        if power:
+            term = "A(x)" if power == 1 else f"A(x)^{power}"
+            if text != "1":
+                term = f"({text})*{term}"
+        else:
+            term = text
+        terms.append((negative, term))
+
+    def predict(values: list[int]) -> int | None:
+        n = len(values)
+        for i in range(len(powers[1]), n):
+            append(values[i])
+        append(0)
+        residual = sum(c * coefficient(k, n - d)
+                       for k, poly in enumerate(polynomials) for d, c in enumerate(poly))
+        for series in powers[1:]:
+            series.pop()
+        value, remainder = divmod(-residual, lead)
+        return None if remainder else value
+
+    return {
+        "family": "algebraic_ogf", "coefficients": polynomials, "seeds": train[:1],
+        "formula": f"{_signed_sum(terms)} = 0", "start_index": origin,
+    }, predict
 
 
 def _quasipolynomial_model(
@@ -204,16 +349,19 @@ def _quasipolynomial_model(
 def discover_formulas(
     seq: Sequence[int | None], *, index_origin: int = 0, prediction_count: int = 5,
     should_stop: Callable[[], bool] | None = None,
-    families: Collection[str] = ("rational_ratio", "polynomial_recurrence", "quasipolynomial"),
+    families: Collection[str] = ("rational_ratio", "polynomial_recurrence", "quasipolynomial", "algebraic_ogf"),
 ) -> list[dict]:
     """Fit at most one model per family on the first two thirds of the query.
 
-    Choose the first training fit in increasing coefficient count (or fewest
-    skipped terms then smallest period). Validate this frozen choice on every
+    Choose the training fit with the fewest skipped terms, breaking ties by
+    coefficient count (or by smallest period). Validate this choice on every
     untouched term; do not try alternative models based on holdout failures.
-    Only exact, integer-valued predictions are reported. Polynomial coefficient
-    lists are in increasing powers of the actual index n. Extrapolation stops
-    at a zero leading coefficient, noninteger output or an 8192-bit limit.
+    Only exact, integer-valued predictions are reported. Recurrence coefficient
+    lists are in increasing powers of the actual index n; seeds include any
+    training prefix needed to cross a singular index. For algebraic OGFs,
+    A(x) is the series starting at index_origin and coefficients are in powers
+    of x. Extrapolation stops at a singular index, noninteger output or the
+    8192-bit limit.
     """
     if len(seq) < 5:
         return []
@@ -234,15 +382,19 @@ def discover_formulas(
         split = len(terms) * 2 // 3
         train, holdout = terms[:split], terms[split:]
 
-        for family in ("rational_ratio", "polynomial_recurrence", "quasipolynomial"):
+        for family in ("rational_ratio", "polynomial_recurrence", "quasipolynomial", "algebraic_ogf"):
             if family not in families:
                 continue
             if family == "quasipolynomial":
                 fitted = _quasipolynomial_model(train, index_origin, len(holdout), should_stop)
+            elif family == "algebraic_ogf":
+                fitted = _algebraic_model(train, index_origin, check)
             else:
                 ratio = family == "rational_ratio"
-                coefficients = _find_recurrence(train, index_origin, ratio, check)
-                fitted = None if coefficients is None else _recurrence_model(coefficients, train, index_origin, ratio)
+                recurrence = _find_recurrence(train, index_origin, ratio, check)
+                fitted = None if recurrence is None else _recurrence_model(
+                    *recurrence, train, index_origin, ratio, check,
+                )
             check()
             if fitted is None:
                 continue

@@ -93,3 +93,31 @@ def test_combo_cli_matches_versioned_schema(tmp_path: Path):
     )
     Draft202012Validator(_schema("combo.schema.json")).validate(payload)
     assert payload["schema_version"] == 1
+
+
+def test_numeric_match_respects_zero_time_cap_and_emits_version(tmp_path: Path):
+    db = _mini_db(tmp_path)
+    args = ("match", "1,1,2,3,5,8", "--db", str(db), "--fast", "--json")
+    normal = _run_json(*args)
+    stopped = _run_json(*args, "--time-cap", "0")
+    assert normal["schema_version"] == stopped["schema_version"] == 1
+    assert normal["matches"]
+    assert stopped["matches"] == []
+    assert stopped["diagnostics"]["timed_out"] is True
+
+
+def test_tsearch_rows_use_versioned_match_serializer(tmp_path: Path):
+    db = _mini_db(tmp_path)
+    payload = _run_json("tsearch", "3,6,9,12,15", "--db", str(db), "--fast", "--json")
+    assert payload["schema_version"] == 1
+    assert payload["matches"]
+    assert all("score" in match and "transform" in match for match in payload["matches"])
+
+
+def test_deep_allows_explicit_modclass_search(tmp_path: Path):
+    payload = _run_json(
+        "analyze", "2,0,3,1,5,4,7,9,11,16", "--db", str(_mini_db(tmp_path)), "--deep",
+        "--modclass", "5", "--modclass-moduli", "2", "--tlimit", "0", "--combos", "0",
+        "--triples", "0", "--similar", "0", "--json",
+    )
+    assert any(row["ids"] == ["A000040", "A000290"] for row in payload["modclass_combinations"])

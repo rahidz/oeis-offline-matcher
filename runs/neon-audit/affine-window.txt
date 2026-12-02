@@ -1,0 +1,19 @@
+Blind case: negative-window-totient (14 visible terms, 4 hidden).
+Corpus: November 8, 2026 snapshot, 401,133 sequences in both runs.
+Same analysis code and frozen bench_blind.py profile. The after DB is a
+copy of the before DB with only affine_signatures replaced.
+
+.venv/bin/python scripts/bench_blind.py --db data/processed/oeis.db \
+  --case negative-window-totient --json runs/neon-audit/affine-window-before.json
+.venv/bin/python scripts/bench_blind.py --db /tmp/oeis-affine-audit.VFPTlQ/full.db \
+  --case negative-window-totient --json runs/neon-audit/affine-window-after.json
+
+Before (positions 0–5): no correct tail or recovered generator.
+After (positions 0–24): correct 4-term tail at affine rank 1; generating
+A000010 shift 11, scale -23, intercept 11 recovered at rank 3.
+First useful result 2.83 ms; total end-to-end time 9.19 s vs 9.16 s before.
+
+The new index was built with oeis_matcher.affine.build_affine_index() on
+the complete copied sequences table (id, name, length, terms).
+12,292,255 keys, 50.9 seconds, 362.3 MiB by SQLite dbstat, vs the
+original 6,468,114 keys and 216.1 MiB.

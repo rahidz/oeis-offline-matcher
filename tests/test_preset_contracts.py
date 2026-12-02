@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from oeis_matcher.cli import PRESETS, _parse_extra_transforms
+from oeis_matcher.presets import PRESETS, _parse_extra_transforms
 
 
 def test_runtime_contracts_for_fast_deep_max_presets():
@@ -45,6 +45,9 @@ def test_max_preset_is_exhaustive_ceiling_defaults():
         "inv_stirling2",
         "ogf_inverse",
         "series_reversion",
+        "hankel",
+        "sfraction",
+        "jfraction",
         "lpf",
         "gpf",
         "rad",

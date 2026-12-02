@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,14 +13,14 @@ from pathlib import Path
 class InvestigationStore:
     def __init__(self, path: Path):
         self.path = path
+        self._schema_ready = False
+        self._schema_lock = threading.Lock()
 
-    @contextmanager
-    def _connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.path)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON")
+    def _initialize(self, conn) -> None:
+        with self._schema_lock:
+            if self._schema_ready:
+                return
+            conn.execute("PRAGMA journal_mode = WAL").close()
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS investigations (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
@@ -32,21 +33,30 @@ class InvestigationStore:
                     payload TEXT NOT NULL, PRIMARY KEY (investigation_id, id)
                 );
             """)
+            self._schema_ready = True
+
+    @contextmanager
+    def _connect(self):
+        if not self._schema_ready:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            if not self._schema_ready:
+                self._initialize(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
 
     @staticmethod
-    def _insert_run(conn, investigation_id, job) -> None:
+    def _run_values(investigation_id, job) -> tuple:
         query = (job["output"] or {}).get("query") if isinstance(job["output"], dict) else None
-        conn.execute(
-            "INSERT INTO investigation_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                investigation_id, job["id"], job.get("parent_run_id"), job["finished_at"],
-                job["status"], len(query) if isinstance(query, list) else 0,
-                json.dumps(job, ensure_ascii=False),
-            ),
+        return (
+            investigation_id, job["id"], job.get("parent_run_id"), job["finished_at"],
+            job["status"], len(query) if isinstance(query, list) else 0,
+            json.dumps(job),
         )
 
     def create(self, job: dict) -> dict:
@@ -55,19 +65,21 @@ class InvestigationStore:
         if len(query) > 6:
             title += ", …"
         investigation_id = uuid.uuid4().hex
+        run = self._run_values(investigation_id, {**job, "parent_run_id": None})
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO investigations (id, title, updated_at) VALUES (?, ?, ?)",
                 (investigation_id, title, job["finished_at"]),
             )
-            self._insert_run(conn, investigation_id, {**job, "parent_run_id": None})
+            conn.execute("INSERT INTO investigation_runs VALUES (?, ?, ?, ?, ?, ?, ?)", run)
         return self.get(investigation_id)
 
     def append_run(self, investigation_id: str, job: dict) -> None:
+        run = self._run_values(investigation_id, job)
         with self._connect() as conn:
-            self._insert_run(conn, investigation_id, job)
+            conn.execute("INSERT INTO investigation_runs VALUES (?, ?, ?, ?, ?, ?, ?)", run)
             conn.execute(
-                "UPDATE investigations SET updated_at = ? WHERE id = ?", (job["finished_at"], investigation_id)
+                "UPDATE investigations SET updated_at = MAX(updated_at, ?) WHERE id = ?", (job["finished_at"], investigation_id)
             )
 
     def list(self) -> list[dict]:

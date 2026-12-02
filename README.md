@@ -44,8 +44,8 @@ finite evidence for investigation, not proofs or claims of novelty.
 ## Explore by discovery potential or notability
 
 ```bash
-# One-time offline preprocessing (repeat after refreshing/rebuilding the catalog).
-# The optional local oeisdata mirror adds comments, references and incoming links.
+# Upgrade a catalog built before text indexes and rankings were automatic.
+# The local oeisdata mirror adds comments, references and incoming links.
 scripts/oeis-start -- oeis search-index
 
 scripts/oeis-start -- oeis search 'polyomino' --rank discovery
@@ -70,7 +70,8 @@ phrases; `-` excludes a word/filter. Supported fields: `name:`, `formula:`,
 Comma-separated keyword tags are all required. Numeric queries match contiguous
 **stored catalog terms**, not arbitrary b-file terms; `?` matches exactly one term.
 Use `*` to browse everything. A space after a field's colon is allowed; quote
-multiword field values. No parentheses/Boolean nesting is implemented.
+multiword field values. Text matches literal substrings without case or accent
+distinctions. No parentheses/Boolean nesting is implemented.
 
 Every result contains discovery, notability, and balanced scores (0–100),
 regardless of the selected ordering. The entire matching set is ranked before
@@ -120,7 +121,7 @@ scripts/oeis-start -- oeis ui
 scripts/oeis-start -- oeis ui --no-browser
 ```
 
-`oeis ui` serves only on loopback and opens the printed URL in your browser. It prefers port 8766, reuses an existing OEIS UI there, or picks a free port if another service occupies it. It provides guided access to sequence and fielded matching, transforms, combinations, full analysis, data health and maintenance, b-file tools, and self-check. Long-running work shows its running time and can be cancelled from the page.
+`oeis ui` serves only on loopback and opens the printed URL in your browser. It prefers port 8766, reuses an existing OEIS UI there, or picks a free port if another service occupies it. It provides guided access to sequence and fielded matching, transforms, combinations, full analysis, data health and maintenance, b-file tools, and self-check. The page shows Analyze’s current stage and lets you cancel long-running jobs. Browser maintenance uses trusted configured paths and sources; use the CLI to override them. Browser checkpoint names refer to files under `data/web-checkpoints/`.
 
 Choose **Save investigation** after an Analyze run to keep its full input, options,
 results, and catalog and b-file manifest markers. In **Investigations**, add notes,
@@ -237,12 +238,15 @@ command groups the explanations by prediction. The second excludes costly
 indices, then prefers the index that separates the most pairs. Missing future
 terms are unknowns, not disagreements. Index zero is the default origin.
 
-`analyze` also fits rational consecutive-term ratios and polynomial-coefficient
-recurrences without requiring an OEIS hit. For instance, the Catalan prefix
+`analyze` also fits rational consecutive-term ratios, polynomial-coefficient
+recurrences and quadratic or cubic algebraic generating functions without
+requiring an OEIS hit. For instance, the Catalan prefix
 `1,1,2,5,14,42,132,429,1430,4862,16796,58786,208012,742900,2674440` yields
 `(n+2)a(n+1) = (4n+2)a(n)`: ten training terms, five held-out predictions.
 In JSON, `formulas` contains the seeds, fitted range, validation and predicted
-values. Eventual quasipolynomials give the first index their formula covers.
+values. A recurrence may start after a short initial exception or include extra
+seeds where its leading coefficient vanishes. Algebraic generating functions
+use the first query term as the constant coefficient of the series.
 
 Promising catalog explanations can be checked automatically against local
 b-files. For a deliberately deeper scan, `analyze --bfile-windows` searches
@@ -279,9 +283,9 @@ For each constituent, coefficient `c[j]` multiplies `binom(m,j)`, where
 ### Automatic refresh (Windows + WSL)
 
 `scripts/oeis-refresh` fetches the latest shallow OEIS mirror snapshot, downloads
-fresh terms/titles, extracts metadata from the actual `.seq` entries, and rebuilds
-the main database. It then fetches new/changed canonical b-files and rebuilds their
-manifest. Existing b-file repairs are preserved; overlapping upstream/local edits
+fresh terms and titles, and reads each mirror `.seq` entry once. It rebuilds
+the main database with catalog text and precomputed rankings, then fetches
+new/changed canonical b-files and rebuilds their manifest. Existing b-file repairs are preserved; overlapping upstream/local edits
 stop the refresh rather than overwriting local content. The data mirror uses a
 detached checkout so each update need not download months of export history.
 
@@ -366,11 +370,15 @@ oeis analyze "5,17,103,1011,10042" --deep --time-cap 120
 - **deep**: broader transform/combo search for “give it more time” runs (v1.0 target is typically around 1-2 minutes).
 - **max**: exhaustive ceiling mode (no `ultra` tier), with the widest search families, large candidate pools, expanded DB-wide combo fallback, and streaming output by default.
 
-`--time-cap` is the top-level wall-time cap for `tsearch` and for the full `combo`/`analyze` pipelines.
+`--time-cap` replaces the preset’s top-level wall-time cap. A tighter explicit expert cap and individual stage limits still apply. For `match`, it covers exact matching and its fallback as well as similarity.
 
-For **Analyze**, Max stops the search after 3,600 seconds by default. A shorter `--time-cap` (the web form’s **Stop after** field), terminal Ctrl-C, or the web **Cancel** button returns findings collected so far. No checkpoint is needed to see them; use `--checkpoint` if you also want to resume. A cancelled CLI run still prints its report (`--json` included) and exits 130.
+For **Analyze**, Max stops the search after 3,600 seconds by default. A shorter `--time-cap` (the web form’s **Stop after** field), terminal Ctrl-C, or the web **Cancel** button returns findings collected so far. No checkpoint is needed to see them; use `--checkpoint` to save progress and `--resume` to continue with new time budgets or higher combination check limits. A cancelled CLI run still prints its report (`--json` included) and exits 130.
 
 If a transformed term is too expensive to factor within a bounded search, Analyze skips that chain rather than guessing its factors. The JSON count is `diagnostics.scheduling.factorization_skipped_chains`.
+
+The Python API applies these same defaults when given `preset="fast"`, `"deep"`, or `"max"`. Explicit API arguments win; omitting the preset keeps the lighter library defaults.
+
+Max includes bounded Hankel and integral S-/J-fraction transforms. To try them without Max, pass `--extra-transforms hankel,sfraction,jfraction`.
 
 Preset budgets are ceilings, not promises to consume the whole interval. A run can finish early; conversely, the exact set reached before a wall-time boundary can vary slightly by machine. See `docs/reproducibility.md` when results must be pinned exactly.
 
@@ -386,7 +394,10 @@ Also note: two-sequence combo search can reuse the *same* OEIS sequence more tha
 
 Under `--max`, combo/pointwise/convolution searches also enable simple per-component transforms (`id,diff,partial_sum`) and allow a small backward-shift window. This is slower, but can uncover more “explanation-style” decompositions.
 
-`--max` also enables an optional SymPy-backed discovery provider for combo candidate buckets. It tries short recurrence/closed-form guesses from the query, probes discovered sequences against the local DB, and injects matched ids with provenance into the bucket.
+`--max` also enables the native discovery provider for combo candidates.
+It probes exact recurrence bases and low-degree polynomial continuations against
+the local DB. The old `sympy` tool name and provenance labels still work, without
+requiring SymPy.
 
 For pointwise and convolution matches, the tool also avoids redundant commutative duplicates when streaming (e.g. it won’t print both `A(n)*diff(A(n))` and `diff(A(n))*A(n)` for the same underlying self-pair).
 

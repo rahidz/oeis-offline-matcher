@@ -198,6 +198,7 @@
         "length": { "type": "integer" },
         "score": { "type": "number" },
         "expression": { "type": "string" },
+        "operator": { "enum": ["mul", "gcd", "lcm", "cauchy", "dirichlet"] },
         "component_transforms": { "type": ["array", "null"], "items": { "type": "string" } },
         "component_terms": { "type": ["array", "null"], "items": { "type": "array", "items": { "type": "integer" } } },
         "combined_terms": { "type": ["array", "null"], "items": { "type": "integer" } },

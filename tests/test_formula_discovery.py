@@ -1,6 +1,7 @@
 from math import comb, factorial
 
 from oeis_matcher.formulas import discover_formulas
+from oeis_matcher.recurrences import constant_recurrence
 
 
 def test_catalan_ratio_fits_then_validates_with_absolute_indices():
@@ -72,3 +73,56 @@ def test_formula_search_limits():
         m["family"] == "quasipolynomial"
         for m in discover_formulas([*(2 ** (i*i + 8) for i in range(9)), *(n*n // 4 for n in range(9, 60))])
     )
+
+
+def test_berlekamp_massey_is_exact_and_keeps_initial_transients():
+    check = lambda: None
+    p = 2**61 - 1
+    assert constant_recurrence([p**k for k in reversed(range(7))], check) == [-1, p]
+    assert constant_recurrence([99, 1, 1, 1, 1], check) == [0, -1, 1]
+    assert constant_recurrence([0, 0, 0, 1, 1], check) is None
+
+
+def test_constant_recurrence_above_old_order_ceiling():
+    terms = [1, 3, 2, 7, -2, 9]
+    for i in range(6, 45):
+        terms.append(2 * terms[i - 5] - terms[i - 6] + terms[i - 3])
+    (model,) = discover_formulas(terms[:35], families={"polynomial_recurrence"})
+    assert model["order"] == 6
+    assert model["coefficients"] == [[1], [-2], [0], [-1], [0], [0], [1]]
+    assert model["predictions"] == terms[35:40]
+
+
+def test_holonomic_recurrence_keeps_seed_at_singular_training_index():
+    # An extension of -2 times the Motzkin numbers. The polynomial
+    # recurrence holds at n=-4 but doesn't determine a(-2).
+    terms = [0, 0, 1, -1, -2, -2]
+    for n in range(2, 40):
+        terms.append(((2*n + 1) * terms[-1] + 3*(n - 1) * terms[-2]) // (n + 2))
+    (model,) = discover_formulas(terms[:25], index_origin=-4, families={"polynomial_recurrence"})
+    assert model["coefficients"] == [[-3, -3], [-5, -2], [4, 1]]
+    assert model["seeds"] == [0, 0, 1]
+    assert model["predictions"] == terms[25:30]
+
+
+def test_eventual_ratio_preserves_holdout_and_survives_unlucky_modulus():
+    p = 2**61 - 1
+    terms = [11, -2, 73, -19, 23] + [factorial(n + 3) for n in range(30)]
+    # All entries vanish mod p, so modular pivots cannot determine or reject
+    # the rational kernel; the original integer rows still determine it.
+    terms = [p * a for a in terms]
+    (model,) = discover_formulas(terms[:27], families={"rational_ratio"})
+    assert 0 < model["start_index"] <= 5
+    assert model["predictions"] == terms[27:32]
+    assert not discover_formulas([*terms[:26], terms[26] + 1], families={"rational_ratio"})
+
+
+def test_quadratic_and_cubic_algebraic_ogfs_predict_held_out_terms():
+    for power in (2, 3):
+        terms = [comb(power * n, n) // ((power - 1) * n + 1) for n in range(24)]
+        (model,) = discover_formulas(terms[:16], index_origin=-3, families={"algebraic_ogf"})
+        assert model["coefficients"] == [[1, 0], [-1, 0], *([[0, 0]] * (power - 2)), [0, 1]]
+        assert model["start_index"] == -3
+        assert model["seeds"] == [1]
+        assert model["predictions"] == terms[16:21]
+        assert not discover_formulas([*terms[:15], terms[15] + 1], families={"algebraic_ogf"})

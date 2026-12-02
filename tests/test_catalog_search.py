@@ -16,8 +16,8 @@ def catalog(tmp_path):
     db = tmp_path / "catalog.db"
     init_db(db)
     write_records([
-        SequenceRecord("A000001", [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144], 12, "Polyomino graphs", ["more"], formula="a(n)=a(n-1)+a(n-2)"),
-        SequenceRecord("A000002", list(range(12)), 12, "Famous polyomino", ["core", "nice"]),
+        SequenceRecord("A000001", [1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144], 12, "Polyomino graphs and 𝐄uler's totient", ["more"], formula="a(n)=a(n-1)+a(n-2)"),
+        SequenceRecord("A000002", list(range(12)), 12, "Famous polyomino: Erdős' Möbius claim", ["core", "nice"]),
         SequenceRecord("A000003", [11, 1, 2, 30, -4], 5, "Obscure entries", ["dead"]),
         SequenceRecord("A000004", [2, 1, 1, 2, 3, 5], 6, "Two words and 100% literal", ["more"]),
     ], db)
@@ -26,10 +26,19 @@ def catalog(tmp_path):
 
 @pytest.mark.parametrize("query,expected", [
     ("polyomino", {"A000001", "A000002"}),
+    ("ppolyom", set()),
+    ("lyomino", {"A000001", "A000002"}),
+    ("Euler's totient", {"A000001"}),
+    ("name:Erdos' MOBIUS", {"A000002"}),
+
     ("keyword: more", {"A000001", "A000004"}),
     ("1,1,2,3", {"A000001", "A000004"}),
     ("1, 1, 2, 3", {"A000001", "A000004"}),
     ("prefix:1,1,2", {"A000001"}),
+    ("prefix:1,1,2,3,5,8,13", {"A000001"}),
+    ("prefix:1,1,2,3,5,99", set()),
+    ("prefix:1,?,2", {"A000001"}),
+    ("-prefix:1,1", {"A000002", "A000003", "A000004"}),
     ("terms:1,?,2,3", {"A000001", "A000004"}),
     ("terms:1,2,3", {"A000001", "A000002", "A000004"}),
     ('"two words" -keyword:dead', {"A000004"}),
@@ -43,7 +52,10 @@ def catalog(tmp_path):
     ("no-such-text", set()),
     ("' OR 1=1 --'", set()),
 ])
-def test_search_language(catalog, query, expected):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_search_language(catalog, query, expected, indexed):
+    if indexed:
+        build_search_profiles(catalog)
     result = search_catalog(query, db_path=catalog)
     assert {row["id"] for row in result["results"]} == expected
     assert result["total"] == len(expected)
@@ -113,3 +125,13 @@ def test_cli_search_and_index(catalog, tmp_path, capsys):
     assert "limit" in capsys.readouterr().err
     assert main(["search", "*", "--db", str(tmp_path / "missing.db")]) == 2
     assert not (tmp_path / "missing.db").exists()
+
+
+
+def test_text_index_rejects_stale_results(catalog):
+    build_search_profiles(catalog)
+    assert search_catalog("name:polyomino", db_path=catalog)["total"] == 2
+    with sqlite3.connect(catalog) as conn:
+        conn.execute("UPDATE sequences SET name='Modified' WHERE id='A000001'")
+    assert search_catalog("name:polyomino", db_path=catalog)["total"] == 1
+    assert search_catalog("name:modified", db_path=catalog)["total"] == 1
