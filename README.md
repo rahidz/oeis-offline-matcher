@@ -309,8 +309,10 @@ starting 28 days after installation. Windows launches the Ubuntu WSL distributio
 as `rahidz`; installer parameters allow different distro/user/project paths. Missed
 runs start when the machine is available again. It does not wake the PC, and the
 Windows user must be signed in (a locked session is fine). No password is stored.
-Failures produce a nonzero task result and are recorded in the log; rerun manually
-after restoring network access. The task does not automatically retry failed runs.
+The installer checks that WSL can reach the executable before registering the task.
+If Windows reports a failed run but `refresh.log` is unchanged, check the task's
+WSL launch arguments. Logging starts only after the script acquires its lock.
+Failed runs are not retried automatically.
 
 Fielded `oeis match` filters (combined with AND):
 - `id:A000045,A000204`

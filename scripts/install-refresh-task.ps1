@@ -7,10 +7,14 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$arguments = "-d `"$Distribution`" -u `"$LinuxUser`" --cd `"$ProjectRoot`" `"$ProjectRoot/scripts/oeis-refresh`""
-$action = New-ScheduledTaskAction `
-    -Execute "$env:SystemRoot\System32\wsl.exe" `
-    -Argument $arguments
+$wsl = "$env:SystemRoot\System32\wsl.exe"
+# WSL can treat redundant quotes around -d and -u values as literal characters.
+if ($Distribution -match '\s') { $Distribution = "`"$Distribution`"" }
+$launch = "-d $Distribution -u $LinuxUser --cd `"$ProjectRoot`" --exec"
+$scriptPath = "./scripts/oeis-refresh"
+$check = Start-Process $wsl -ArgumentList "$launch /usr/bin/test -x $scriptPath" -NoNewWindow -Wait -PassThru
+if ($check.ExitCode -ne 0) { throw "WSL could not access $ProjectRoot/scripts/oeis-refresh as $LinuxUser." }
+$action = New-ScheduledTaskAction -Execute $wsl -Argument "$launch $scriptPath"
 $trigger = New-ScheduledTaskTrigger `
     -Weekly -WeeksInterval 4 -DaysOfWeek $FirstRun.DayOfWeek -At $FirstRun
 # An offset-free boundary preserves the local clock time across DST changes.
