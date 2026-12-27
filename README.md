@@ -250,9 +250,16 @@ use the first query term as the constant coefficient of the series.
 
 Promising catalog explanations can be checked automatically against local
 b-files. For a deliberately deeper scan, `analyze --bfile-windows` searches
-for the whole query beyond catalog prefixes; `oeis bwindow --help` describes
-the dedicated lookup. [Exact affine lookup](docs/affine.md) handles rational
-scales, offsets and shifted starts without enumerating coefficients.
+for the whole query beyond catalog prefixes. The dedicated
+[b-window lookup](docs/bfiles.md#candidate-validation-and-whole-windows) can
+search several windows in one scan:
+
+```bash
+oeis bwindow "196418,317811,514229,832040" "14641,20736,28561,38416"
+```
+
+[Exact affine lookup](docs/affine.md) handles rational scales, offsets and
+shifted starts without enumerating coefficients.
 
 ### Quasipolynomial formulas
 

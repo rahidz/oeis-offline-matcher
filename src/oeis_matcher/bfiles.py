@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import closing
 from datetime import datetime, timezone
@@ -282,13 +282,14 @@ def _build_bfile_index(files_root: Path, db_path: Path, *, rebuild: bool) -> dic
     }
 
 
-def _value_pattern(value: int) -> str:
+def _value_token(value: int) -> str:
     if value == 0:
-        token = r"[+-]?0+"
-    elif value > 0:
-        token = rf"\+?0*{value}"
-    else:
-        token = rf"-0*{-value}"
+        return r"[+-]?0+"
+    return rf"\+?0*{value}" if value > 0 else rf"-0*{-value}"
+
+
+def _value_pattern(value: int) -> str:
+    token = _value_token(value)
     return rf"^[[:space:]]*([+-]?[0-9]+)[[:space:]]+{token}(?:[[:space:]]|$)"
 
 
@@ -643,7 +644,7 @@ class LocalBFiles:
 def _window_positions(
     path: Path, tokens: Sequence[bytes], failure: Sequence[int], should_stop: Callable[[], bool]
 ) -> Iterator[tuple[int, int]]:
-    """KMP on consecutive b-file indices; positions count rows, not physical lines."""
+    """Independent KMP verifier used by external research scripts."""
     width = len(tokens)
     matched = 0
     previous_n: int | None = None
@@ -663,6 +664,94 @@ def _window_positions(
                     matched = failure[matched - 1]
 
 
+def _window_anchor(conn: sqlite3.Connection, terms: Sequence[int], generation: int) -> tuple[int, int]:
+    counts = Counter(terms)
+    postings = {
+        value: row[0]
+        for value in counts
+        if (row := conn.execute(
+            "SELECT total FROM bfile_searches WHERE value = ? AND generation = ?", (str(value), generation)
+        ).fetchone()) is not None
+    }
+    # File counts from the existing cache are useful for comparing known
+    # anchors. Otherwise uncommon, large-magnitude terms are a cheap proxy.
+    return min(
+        enumerate(terms),
+        key=lambda pair: (
+            postings[pair[1]] if len(postings) == len(counts) else 0,
+            -abs(pair[1]).bit_length(),
+            counts[pair[1]],
+            pair[0],
+        ),
+    )
+
+
+# A prefilter may skip anything except a plain "short-index unsigned-value" row.
+# Cover blank/index-only, missing value, and every nonstandard line, including
+# oversized indices that Python may ignore. Only _bfile_rows decides validity.
+_SKIP_LINES = (
+    r"(?:(?:[0-9]*|[0-9]+ |"
+    r"(?: |[0-9]{10}|[0-9]*[^0-9 \n]|[0-9]+ [0-9]*[^0-9\n])[^\n]*)\n)*"
+)
+
+
+def _window_pattern(terms: Sequence[int], anchor: int) -> str:
+    # Keep the regex bounded for long queries. Allow repeated copies of a row
+    # because the exact reader coalesces duplicate indices before matching.
+    start = max(0, min(anchor - 3, len(terms) - 8))
+    rows = [rf"[ \t\v\f\r]*[+-]?[0-9]+[ \t]+{_value_token(v)}\b" for v in terms[start:start + 8]]
+    return "^" + "".join(rf"(?:{row}[^\n]*\n{_SKIP_LINES})+" for row in rows[:-1]) + rows[-1]
+
+
+def _window_matcher(
+    queries: Sequence[Sequence[int]],
+) -> Callable[[Path, Callable[[], bool]], Iterator[tuple[int, int, int]]]:
+    """Aho-Corasick over normalized tokens, sharing prefixes and suffix hits."""
+    edges: list[dict[bytes, int]] = [{}]
+    hits: list[list[int]] = [[]]
+    for i, terms in enumerate(queries):
+        state = 0
+        for value in terms:
+            child = edges[state].setdefault(str(value).encode("ascii"), len(edges))
+            if child == len(edges):
+                edges.append({})
+                hits.append([])
+            state = child
+        hits[state].append(i)
+
+    failure = [0] * len(edges)
+    queue = deque(edges[0].values())
+    while queue:
+        parent = queue.popleft()
+        for token, child in edges[parent].items():
+            queue.append(child)
+            state = failure[parent]
+            while state and token not in edges[state]:
+                state = failure[state]
+            failure[child] = edges[state].get(token, 0)
+            hits[child].extend(hits[failure[child]])
+
+    width = max(map(len, queries))
+
+    def positions(path: Path, should_stop: Callable[[], bool]) -> Iterator[tuple[int, int, int]]:
+        state = 0
+        previous = None
+        lines = [0] * width
+        for row, (n, value, line) in enumerate(_bfile_rows(path, should_stop)):
+            if previous is not None and n != previous + 1:
+                state = 0
+            previous = n
+            lines[row % width] = line
+            while state and value not in edges[state]:
+                state = failure[state]
+            state = edges[state].get(value, 0)
+            for i in hits[state]:
+                length = len(queries[i])
+                yield i, n - length + 1, lines[(row + 1 - length) % width]
+
+    return positions
+
+
 def search_bfile_windows(
     db_path: Path,
     terms: Sequence[int],
@@ -674,7 +763,24 @@ def search_bfile_windows(
     exclude_ids: Collection[str] = (),
 ) -> dict:
     """Find every occurrence of an exact contiguous window in canonical b-files."""
-    if not terms or any(not isinstance(value, int) for value in terms):
+    return search_bfile_windows_batch(
+        db_path, [terms], oeis_db=oeis_db, limit=limit, threads=threads,
+        max_time_s=max_time_s, exclude_ids=exclude_ids,
+    )[0]
+
+
+def search_bfile_windows_batch(
+    db_path: Path,
+    queries: Sequence[Sequence[int]],
+    *,
+    oeis_db: Path | None = None,
+    limit: int = 20,
+    threads: int = 0,
+    max_time_s: float | None = 420,
+    exclude_ids: Collection[str] = (),
+) -> list[dict]:
+    """Share a corpus pass and deadline, keeping counts and top hits per query."""
+    if not queries or any(not terms or any(not isinstance(v, int) for v in terms) for terms in queries):
         raise ValueError("an exact window needs one or more integers")
     started = time.perf_counter()
     deadline = None if max_time_s is None else started + max_time_s
@@ -689,49 +795,24 @@ def search_bfile_windows(
         if root is None or not (files_root := Path(root)).is_dir():
             raise FileNotFoundError(f"b-file corpus missing: {root}")
         generation = int(_metadata(conn, "generation", "0") or 0)
-        counts = Counter(terms)
-        postings = {
-            value: row[0]
-            for value in counts
-            if (row := conn.execute(
-                "SELECT total FROM bfile_searches WHERE value = ? AND generation = ?", (str(value), generation)
-            ).fetchone()) is not None
-        }
-        # File counts from the existing cache are useful for comparing known
-        # anchors. Otherwise uncommon, large-magnitude terms are a cheap proxy.
-        i, anchor = min(
-            enumerate(terms),
-            key=lambda pair: (
-                postings[pair[1]] if len(postings) == len(counts) else 0,
-                -abs(pair[1]).bit_length(),
-                counts[pair[1]],
-                pair[0],
-            ),
-        )
-        timeout = deadline - time.perf_counter() if deadline is not None else None
+        anchors = [_window_anchor(conn, terms, generation) for terms in queries]
+        patterns = dict.fromkeys(_window_pattern(terms, i) for terms, (i, _) in zip(queries, anchors))
         command = [
             "rg", "--no-config", "--text", "--files-with-matches", "--null", "--no-ignore", "--hidden",
             "--threads", str(max(0, threads)), "--iglob", _CANONICAL_GLOB,
-            _value_pattern(anchor), str(files_root),
+            "--multiline", "--no-unicode", "--encoding", "none", "-f", "-", str(files_root),
         ]
+        timeout = deadline - time.perf_counter() if deadline is not None else None
         try:
-            process = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
+            process = subprocess.run(command, input="\n".join(patterns).encode("ascii"), capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise TimeoutError(f"b-file window search exceeded {max_time_s:g}s") from exc
         if process.returncode not in (0, 1):
             raise RuntimeError(os.fsdecode(process.stderr).strip() or f"ripgrep exited {process.returncode}")
 
-        tokens = [str(value).encode("ascii") for value in terms]
-        failure = [0] * len(tokens)
-        matched = 0
-        for j in range(1, len(tokens)):
-            while matched and tokens[j] != tokens[matched]:
-                matched = failure[matched - 1]
-            if tokens[j] == tokens[matched]:
-                matched += 1
-            failure[j] = matched
-        total = 0
-
+        positions = _window_matcher(queries)
+        totals = [0] * len(queries)
+        heaps: list[list[tuple]] = [[] for _ in queries]
         select = "SELECT b.seq_id, b.relpath, NULL, NULL FROM bfiles b"
         if oeis_db and Path(oeis_db).is_file():
             conn.execute("ATTACH DATABASE ? AS catalog", (Path(oeis_db).resolve().as_uri() + "?mode=ro",))
@@ -740,42 +821,49 @@ def search_bfile_windows(
                 select = """SELECT b.seq_id, b.relpath, s.name, s.keywords FROM bfiles b
                             LEFT JOIN catalog.sequences s ON s.id = b.seq_id"""
 
-        def occurrences() -> Iterator[dict]:
-            nonlocal total
-            paths = (
-                Path(os.fsdecode(raw_path)).relative_to(files_root).as_posix()
-                for raw_path in process.stdout.split(b"\0") if raw_path
-            )
-            while batch := list(islice(paths, 500)):
-                if should_stop():
-                    raise TimeoutError(f"b-file window search exceeded {max_time_s:g}s")
-                placeholders = ",".join("?" for _ in batch)
-                rows = conn.execute(f"{select} WHERE b.status = 'ok' AND b.relpath IN ({placeholders})", batch)
-                for seq_id, relpath, name, keywords_raw in rows:
-                    if seq_id in excluded:
+        paths = (
+            Path(os.fsdecode(raw_path)).relative_to(files_root).as_posix()
+            for raw_path in process.stdout.split(b"\0") if raw_path
+        )
+        while batch := list(islice(paths, 500)):
+            if should_stop():
+                raise TimeoutError(f"b-file window search exceeded {max_time_s:g}s")
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(f"{select} WHERE b.status = 'ok' AND b.relpath IN ({placeholders})", batch)
+            for seq_id, relpath, name, keywords_raw in rows:
+                if seq_id in excluded:
+                    continue
+                keywords = keywords_raw.split(",") if keywords_raw else []
+                popularity = sum(weight for term, weight in (("core", 4), ("nice", 2), ("easy", 1)) if term in keywords)
+                for i, n, line in positions(files_root / relpath, should_stop):
+                    totals[i] += 1
+                    heap = heaps[i]
+                    # Worst retained hit first; fixed-width A-numbers sort numerically.
+                    score = popularity, -abs(n), -n, -int(seq_id[1:]), -line
+                    if len(heap) == limit and score <= heap[0][0]:
                         continue
-                    keywords = keywords_raw.split(",") if keywords_raw else []
-                    popularity = sum(weight for term, weight in (("core", 4), ("nice", 2), ("easy", 1)) if term in keywords)
-                    for n, line in _window_positions(files_root / relpath, tokens, failure, should_stop):
-                        total += 1
-                        yield {
-                            "id": seq_id, "n": n, "start_index": n, "end_n": n + len(terms) - 1, "length": len(terms),
-                            "line": line, "path": relpath, "name": name, "keywords": keywords, "popularity": popularity,
-                        }
+                    length = len(queries[i])
+                    hit = {
+                        "id": seq_id, "n": n, "start_index": n, "end_n": n + length - 1, "length": length,
+                        "line": line, "path": relpath, "name": name, "keywords": keywords, "popularity": popularity,
+                    }
+                    if len(heap) < limit:
+                        heapq.heappush(heap, (score, hit))
+                    else:
+                        heapq.heapreplace(heap, (score, hit))
 
-        def rank(row: dict) -> tuple:
-            return -row["popularity"], abs(row["n"]), row["n"], row["id"], row["line"]
-
-        matches = heapq.nsmallest(limit, occurrences(), key=rank)
-
-    return {
-        "schema_version": 1,
-        "query": list(terms),
-        "anchor": {"value": anchor, "query_index": i},
-        "total": total,
-        "matches": [dict(row, rank=rank) for rank, row in enumerate(matches, 1)],
-        "limit": limit,
-        "truncated": total > limit,
-        "scan_seconds": round(time.perf_counter() - started, 3),
-        "generation": generation,
-    }
+    elapsed = round(time.perf_counter() - started, 3)
+    return [
+        {
+            "schema_version": 1,
+            "query": list(terms),
+            "anchor": {"value": anchor, "query_index": index},
+            "total": total,
+            "matches": [dict(row, rank=r) for r, (_, row) in enumerate(sorted(heap, reverse=True), 1)],
+            "limit": limit,
+            "truncated": total > limit,
+            "scan_seconds": elapsed,
+            "generation": generation,
+        }
+        for terms, (index, anchor), total, heap in zip(queries, anchors, totals, heaps)
+    ]

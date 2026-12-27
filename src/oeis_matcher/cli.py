@@ -44,7 +44,7 @@ from .sync import DEFAULT_NAMES_URL, DEFAULT_OEISDATA_REPO, DEFAULT_STRIPPED_URL
 from .storage import ensure_db_indexes, get_sequence_by_id, iter_sequences
 from .freshness import build_status_report, update_build_metadata, update_sync_metadata
 from .explanation_ranking import parse_family_quotas
-from .bfiles import build_bfile_index, fetch_bfiles, search_bfile_index, search_bfile_windows
+from .bfiles import build_bfile_index, fetch_bfiles, search_bfile_index, search_bfile_windows_batch
 from . import __version__
 from .presets import PRESETS, _parse_int_list, transform_parameters
 
@@ -1604,13 +1604,13 @@ def _main(argv=None):
     p_bsearch.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
 
     p_bwindow = sub.add_parser("bwindow", help="Search exact contiguous windows in local b-files.")
-    p_bwindow.add_argument("terms", help="Comma- or space-separated integers")
+    p_bwindow.add_argument("terms", nargs="+", help="One argument per query, with comma- or space-separated integers")
     p_bwindow.add_argument("--db", default="data/processed/bfiles.db", help="Manifest built by oeis bindex")
     p_bwindow.add_argument("--oeis-db", default=default_db, help="Main database for names and popularity")
-    p_bwindow.add_argument("--limit", type=int, default=20, help="Maximum matches to print")
+    p_bwindow.add_argument("--limit", type=int, default=20, help="Maximum matches to print per query")
     p_bwindow.add_argument("--threads", type=int, default=0, help="ripgrep worker count (0=automatic)")
-    p_bwindow.add_argument("--max-time", type=float, default=120, help="Scan time limit in seconds")
-    p_bwindow.add_argument("--json", action="store_true", dest="as_json", help="Output JSON")
+    p_bwindow.add_argument("--max-time", type=float, help="Shared seconds (default: 120 single, 420 batch)")
+    p_bwindow.add_argument("--json", action="store_true", dest="as_json", help="Output JSON (array for multiple queries)")
 
     p_opt = sub.add_parser("optimize-db", help="Create missing SQLite indexes for faster searches (one-time).")
     p_opt.add_argument("--db", default=default_db, help="SQLite index path")
@@ -2432,23 +2432,28 @@ def _main(argv=None):
         import re
 
         try:
-            terms = [int(token) for token in re.split(r"[,\s]+", args.terms) if token]
-            result = search_bfile_windows(
-                Path(args.db), terms, oeis_db=Path(args.oeis_db),
-                limit=args.limit, threads=args.threads, max_time_s=args.max_time,
+            queries = [[int(token) for token in re.split(r"[,\s]+", query) if token] for query in args.terms]
+            default_time = 120 if len(queries) == 1 else 420
+            results = search_bfile_windows_batch(
+                Path(args.db), queries, oeis_db=Path(args.oeis_db), limit=args.limit, threads=args.threads,
+                max_time_s=args.max_time if args.max_time is not None else default_time,
             )
         except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
             print(f"bwindow failed: {exc}", file=sys.stderr)
             return 2
         if args.as_json:
-            print(json.dumps(result, indent=2))
+            print(json.dumps(results if len(results) > 1 else results[0], indent=2))
             return 0
-        print(f"windows={result['total']} anchor={result['anchor']['value']} scan={result['scan_seconds']:.1f}s")
-        for row in result["matches"]:
-            name = f" - {row['name']}" if row["name"] else ""
-            print(f"{row['rank']:>2}. {row['id']} n={row['n']}..{row['end_n']}{name}")
-        if result["truncated"]:
-            print(f"... and {result['total'] - len(result['matches'])} more")
+        for index, result in enumerate(results, 1):
+            if len(results) > 1:
+                terms = ",".join(map(str, result["query"]))
+                print(f"Query {index}: {terms}")
+            print(f"windows={result['total']} anchor={result['anchor']['value']} scan={result['scan_seconds']:.1f}s")
+            for row in result["matches"]:
+                name = f" - {row['name']}" if row["name"] else ""
+                print(f"{row['rank']:>2}. {row['id']} n={row['n']}..{row['end_n']}{name}")
+            if result["truncated"]:
+                print(f"... and {result['total'] - len(result['matches'])} more")
         return 0
 
     if args.cmd == "optimize-db":

@@ -60,11 +60,19 @@ To look beyond the catalog entirely, opt in to a corpus scan:
 
 ```bash
 oeis bwindow "196418,317811,514229,832040" --max-time 120
+oeis bwindow "196418,317811,514229,832040" "14641,20736,28561,38416" --max-time 420 --json
 oeis analyze "196418,317811,514229,832040" --bfile-windows
 ```
 
-The scan shortlists files using a distinctive query value, then checks consecutive
-b-file indices throughout each shortlisted file. Repeated and overlapping
-matches are counted separately. The result limit caps what is shown, not what
-is checked. A cold scan may read the full corpus; a timeout does not report a
-partial count.
+Pass one quoted argument per query. If a query starts with a negative
+integer, put options first and use `--` before the query arguments. JSON is a
+single result object for one query and an array in input order for multiple
+queries.
+
+Ripgrep shortlists files using up to eight terms around each anchor.
+A shared Aho-Corasick matcher checks every query against consecutive indices
+in one read per candidate file. Queries share one corpus scan and one
+`--max-time` deadline (420 seconds for a batch, 120 for a single query).
+Repeated and overlapping matches count separately;
+`--limit` caps displayed matches per query, not the total counted.
+A cold scan may read the full corpus. A timeout produces no partial results.
